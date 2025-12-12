@@ -1,31 +1,15 @@
 {
-  "name": "next-ai-editor-demo",
-  "version": "0.1.0",
+  "name": "nextjs-ai-editor-workspace",
+  "version": "1.0.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
-    "build": "next build",
-    "start": "next start",
-    "lint": "next lint"
-  },
-  "dependencies": {
-    "@babel/generator": "^7.28.5",
-    "@babel/parser": "^7.28.5",
-    "@babel/traverse": "^7.28.5",
-    "@babel/types": "^7.28.5",
-    "@jridgewell/source-map": "^0.3.11",
-    "@langchain/anthropic": "^1.2.3",
-    "@langchain/core": "^1.1.4",
-    "next": "16.0.8",
-    "react": "19.2.1",
-    "react-dom": "19.2.1"
+    "dev:ecommerce": "pnpm --filter e-commerce dev",
+    "dev:blog": "pnpm --filter blog dev",
+    "build": "pnpm --filter ai-editor build && pnpm --filter e-commerce build && pnpm --filter blog build",
+    "build:package": "pnpm --filter ai-editor build",
+    "clean": "pnpm -r exec rm -rf dist .next node_modules"
   },
   "devDependencies": {
-    "@types/babel__generator": "^7.27.0",
-    "@types/babel__traverse": "^7.28.0",
-    "@types/node": "22.13.10",
-    "@types/react": "19.2.7",
-    "@types/react-dom": "19.2.3",
-    "typescript": "5.9.3"
+    "typescript": "^5.7.2"
   }
 }
