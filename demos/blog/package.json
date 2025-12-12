@@ -10,7 +10,7 @@
   },
   "dependencies": {
     "@types/react-syntax-highlighter": "^15.5.13",
-    "@your-scope/nextjs-ai-editor": "workspace:*",
+    "next-ai-editor": "workspace:*",
     "next": "16.0.8",
     "react": "19.2.1",
     "react-dom": "19.2.1",

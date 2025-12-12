@@ -1,7 +1,7 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   reactStrictMode: true,
-  transpilePackages: ["@your-scope/nextjs-ai-editor"],
+  transpilePackages: ["next-ai-editor"],
 };
 
 module.exports = nextConfig;

@@ -1,7 +1,8 @@
 {
-  "name": "@your-scope/nextjs-ai-editor",
+  "name": "next-ai-editor",
   "version": "0.1.0",
-  "description": "AI-powered React component editor for Next.js",
+  "description": "AI-powered React component editor for Next.js - edit your components with natural language in development mode",
+  "author": "Jesse Halpern",
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
@@ -31,12 +32,13 @@
   "scripts": {
     "dev": "vite build --watch",
     "build": "vite build && tsc --emitDeclarationOnly --declaration --declarationDir dist",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "pnpm run build"
   },
   "peerDependencies": {
-    "next": "^16.0.0",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "next": ">=15.0.0",
+    "react": ">=18.0.0",
+    "react-dom": ">=18.0.0"
   },
   "dependencies": {
     "@babel/parser": "^7.26.3",
@@ -58,17 +60,29 @@
   },
   "keywords": [
     "nextjs",
+    "next",
     "react",
     "ai",
     "editor",
     "claude",
     "anthropic",
-    "code-editor"
+    "code-editor",
+    "visual-editor",
+    "component-editor",
+    "development-tools",
+    "llm"
   ],
+  "homepage": "https://github.com/anon-dot-com/next-ai-editor#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/your-username/nextjs-ai-editor.git",
+    "url": "https://github.com/anon-dot-com/next-ai-editor.git",
     "directory": "packages/ai-editor"
   },
-  "license": "MIT"
+  "bugs": {
+    "url": "https://github.com/anon-dot-com/next-ai-editor/issues"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  }
 }

@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { AIEditorProvider } from "@your-scope/nextjs-ai-editor/client";
+import { AIEditorProvider } from "next-ai-editor/client";
 
 export const metadata: Metadata = {
   title: "E-Commerce Demo | AI Editor",

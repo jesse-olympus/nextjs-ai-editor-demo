@@ -1,0 +1,44 @@
+# Source files
+src/
+*.ts
+*.tsx
+!*.d.ts
+
+# Build config
+tsconfig.json
+vite.config.ts
+.gitignore
+
+# Development
+node_modules/
+.DS_Store
+*.log
+
+# Tests
+test/
+tests/
+*.test.ts
+*.test.tsx
+*.spec.ts
+*.spec.tsx
+
+# Examples and demos
+examples/
+demo/
+demos/
+
+# Documentation (except README and LICENSE)
+docs/
+*.md
+!README.md
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Misc
+.env
+.env.local
+.env.*.local

@@ -1,4 +1,4 @@
-import { handleAIEditorRequest } from "@your-scope/nextjs-ai-editor/server";
+import { handleAIEditorRequest } from "next-ai-editor/server";
 
 export const GET = handleAIEditorRequest;
 export const POST = handleAIEditorRequest;
