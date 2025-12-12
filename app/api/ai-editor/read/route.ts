@@ -4,26 +4,47 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import fs from "fs/promises";
-import path from "path";
+import traverse from "@babel/traverse";
+import type { NodePath } from "@babel/traverse";
+import * as t from "@babel/types";
+import {
+  validateDevMode,
+  normalizePath,
+  resolveFilePath,
+} from "@/lib/ai-editor-utils";
 import {
   parseDebugStack,
   resolveOriginalPosition,
 } from "@/lib/source-map-resolver";
+import {
+  parseFile,
+  findTargetElement,
+  type ElementContext,
+} from "@/lib/ai-editor-ast";
 
 export async function GET(req: NextRequest) {
-  if (process.env.NODE_ENV !== "development") {
-    return NextResponse.json(
-      { success: false, error: "Dev only" },
-      { status: 403 },
-    );
-  }
+  const devModeError = validateDevMode();
+  if (devModeError) return devModeError;
 
   const { searchParams } = new URL(req.url);
   let filePath = searchParams.get("path") || "";
   let lineNumber = parseInt(searchParams.get("line") || "1");
+  const debugStack = searchParams.get("debugStack") || "";
+
+  // Parse element context from query params
   const tagName = searchParams.get("tagName") || "";
   const nthOfType = parseInt(searchParams.get("nthOfType") || "0");
-  const debugStack = searchParams.get("debugStack") || "";
+  const textContent = searchParams.get("textContent") || "";
+  const className = searchParams.get("className") || "";
+
+  const elementContext: ElementContext | undefined = tagName
+    ? {
+        tagName,
+        nthOfType: nthOfType > 0 ? nthOfType : undefined,
+        textContent: textContent || undefined,
+        className: className || undefined,
+      }
+    : undefined;
 
   const projectRoot = process.cwd();
 
@@ -36,85 +57,109 @@ export async function GET(req: NextRequest) {
         projectRoot,
       );
       if (originalPos) {
-        // Use the resolved original position
         filePath = originalPos.source;
         lineNumber = originalPos.line;
       }
     }
   }
 
-  // Normalize path - with turbopack, preserve the actual file path
-  const normalizedPath = filePath
-    .replace(/^webpack-internal:\/\/\/\([^)]+\)\/\.\//, "")
-    .replace(/^webpack-internal:\/\/\/\([^)]+\)\//, "")
-    .replace(/^webpack-internal:\/\//, "")
-    .replace(/^webpack:\/\/[^/]*\//, "")
-    .replace(/^\.\//, "")
-    .replace(/\?.*$/, "");
-
-  // Try multiple locations
-  const tryPaths = [
-    path.resolve(projectRoot, normalizedPath),
-    path.resolve(projectRoot, "src", normalizedPath),
-    path.resolve(projectRoot, "app", normalizedPath),
-  ];
-
-  let content = "";
-
-  for (const tryPath of tryPaths) {
-    if (!tryPath.startsWith(projectRoot)) continue;
-    try {
-      content = await fs.readFile(tryPath, "utf-8");
-      break;
-    } catch {}
-  }
-
-  if (!content) {
+  // Normalize and resolve file path
+  const normalizedPath = normalizePath(filePath);
+  const absolutePath = await resolveFilePath(projectRoot, normalizedPath);
+  if (!absolutePath) {
     return NextResponse.json(
       { success: false, error: "File not found" },
       { status: 404 },
     );
   }
 
-  const lines = content.split("\n");
+  const content = await fs.readFile(absolutePath, "utf-8");
 
-  // Find the specific element if tag info provided
-  let elementLine = lineNumber;
-  let elementEndLine = lineNumber;
-  if (tagName && nthOfType > 0) {
-    const found = findElementLine(lines, lineNumber, tagName, nthOfType);
-    if (found) {
-      elementLine = found.startLine;
-      elementEndLine = found.endLine;
-    }
+  // Parse with Babel to find component and element
+  const ast = parseFile(content);
+  if (!ast) {
+    return NextResponse.json(
+      { success: false, error: "Failed to parse file" },
+      { status: 400 },
+    );
   }
 
-  // Return context around the element
-  const contextBefore = 3;
-  const contextAfter = 20;
-  const start = Math.max(0, elementLine - contextBefore - 1);
-  const end = Math.min(lines.length, elementLine + contextAfter);
+  // Extract component name from file (assuming export default)
+  let componentName = "";
+  traverse(ast, {
+    ExportDefaultDeclaration(path: NodePath<t.ExportDefaultDeclaration>) {
+      if (t.isFunctionDeclaration(path.node.declaration)) {
+        componentName = path.node.declaration.id?.name || "";
+      }
+    },
+  });
 
-  const preview = lines.slice(start, end).join("\n");
+  if (!componentName) {
+    // Fallback: return full file
+    return NextResponse.json({
+      success: true,
+      content,
+      lineStart: 1,
+      lineEnd: content.split("\n").length,
+    });
+  }
+
+  // Find component and target element using same logic as /edit
+  const target = findTargetElement(ast, content, {
+    componentName,
+    lineNumber,
+    elementContext,
+  });
+
+  if (!target) {
+    return NextResponse.json({
+      success: true,
+      content,
+      lineStart: 1,
+      lineEnd: content.split("\n").length,
+    });
+  }
+
+  // Log what we found for debugging
+  console.log(`[/read] Found element:`);
+  console.log(`  Component: ${componentName} (lines ${target.componentStart}-${target.componentEnd})`);
+  console.log(`  Target element: lines ${target.startLine}-${target.endLine}`);
+  console.log(`  Element context: tagName=${elementContext?.tagName}, nthOfType=${elementContext?.nthOfType}`);
+
+  // Show a preview of what we found
+  const foundLines = content.split("\n").slice(target.startLine - 1, Math.min(target.startLine + 2, target.endLine));
+  console.log(`  Preview: ${foundLines[0]?.trim()}`);
+  console.log(`  textContent="${elementContext?.textContent}", className="${elementContext?.className}"`);
+
+
+  // Return full component without markers (client will highlight visually)
+  const lines = content.split("\n");
+  const componentLines = lines.slice(
+    target.componentStart - 1,
+    target.componentEnd,
+  );
+
+  const preview = componentLines.join("\n");
 
   return NextResponse.json({
     success: true,
     content: preview,
-    lineStart: start + 1,
-    lineEnd: end,
-    elementLine,
-    totalLines: lines.length,
+    lineStart: target.componentStart,
+    lineEnd: target.componentEnd,
+    targetStartLine: target.startLine,
+    targetEndLine: target.endLine,
+    componentName, // Return the actual component name parsed from code
   });
 }
 
+/**
+ * Old implementation - keeping for backward compatibility
+ */
 interface ElementBounds {
   startLine: number;
   endLine: number;
 }
 
-/**
- * Find the line of a specific element within a component
- */
 function findElementLine(
   lines: string[],
   componentLine: number,

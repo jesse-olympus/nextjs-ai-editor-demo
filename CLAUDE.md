@@ -65,11 +65,16 @@ The application uses a sophisticated **React Fiber + Source Maps** approach to t
    - Component name
    - Line number hint
    - Element context (tag, className, textContent, nth-of-type)
+   - Also determines component boundaries for full context
 4. **AI Generation**: Claude Sonnet 4.5 generates the edited code
+   - **Full Component Context**: LLM receives both the target element AND the entire component
+   - Can make surgical edits to just the target element
+   - Can make broader changes (e.g., parent flex layout, wrapper divs) when needed
    - Includes edit history from current session for context
    - LLM sees previous changes to build upon them
+   - Uses `// FULL_COMPONENT` marker when returning modified component instead of just target
 5. **Validation**: Parses generated code to ensure it's valid JSX
-6. **Application**: Replaces target lines in source file
+6. **Application**: Replaces either target element lines OR full component lines based on AI response
 7. **Session Management**:
    - Edit added to history
    - User can continue editing same component or finish
@@ -100,13 +105,31 @@ The editor uses a scoring system to find the exact element to edit:
 - Finds component boundaries first (function/class declarations)
 - Searches for JSX elements within component bounds
 - Uses element context to score matches and find precise target
+- Returns both target element bounds AND component bounds
 - Preserves indentation when applying edits
+
+### Full Component Context
+
+The AI editor provides full component awareness with precise targeting:
+- **Target Element**: The specific JSX element the user clicked (e.g., a button)
+- **Full Component**: The entire component function/declaration containing the element
+- **Line Annotations**: Target element lines are annotated with comments like `// ← CLICKED ELEMENT STARTS` in the code shown to AI
+- **Smart Editing**: AI can choose to modify just the target OR the broader component
+- **Use Cases**:
+  - Changing button color → modifies just the button
+  - "Make this flex row" → modifies parent container's flex direction
+  - "Add padding around this" → may add wrapper div in component
+  - "Center this vertically" → may modify parent's align-items
+- **Implementation**: AI returns `// FULL_COMPONENT` marker when broader changes needed
 
 ### AI Editor UI
 
 - Keyboard shortcut: `Ctrl+Shift+E` (or `Cmd+Shift+E` on Mac) to toggle
 - Hover shows component name and source location tooltip
 - Click opens edit modal with code preview
+  - **Source Preview**: Shows full component with line numbers
+  - Clicked element lines are highlighted with colored background
+  - Helps verify correct element was identified before editing
 - `Ctrl+Enter` (or `Cmd+Enter`) to apply changes
 - **Multi-edit sessions**: Make multiple sequential edits to the same component
   - Edit history is tracked per component session

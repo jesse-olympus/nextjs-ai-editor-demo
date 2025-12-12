@@ -168,8 +168,25 @@ export async function resolveOriginalPosition(
     compiledFilePath = cleanPathTurbopack(compiledFilePath);
     console.log("After cleanPathTurbopack:", compiledFilePath);
 
+    // Check if it's an HTTP URL (from dev server)
+    if (compiledFilePath.startsWith("http://") || compiledFilePath.startsWith("https://")) {
+      // Convert HTTP URL to filesystem path
+      // e.g., http://localhost:3002/_next/static/chunks/... -> <projectRoot>/.next/dev/static/chunks/...
+      const url = new URL(compiledFilePath);
+      const pathname = url.pathname; // e.g., /_next/static/chunks/...
+
+      // Map to filesystem (dev server serves from .next/dev/)
+      if (pathname.startsWith("/_next/")) {
+        // Replace /_next/ with .next/dev/
+        const relativePath = pathname.substring("/_next/".length); // e.g., static/chunks/...
+        compiledFilePath = path.join(projectRoot, ".next", "dev", relativePath);
+      } else {
+        console.warn("Unexpected HTTP URL path:", pathname);
+        return null;
+      }
+    }
     // Resolve the path relative to project root
-    if (!path.isAbsolute(compiledFilePath)) {
+    else if (!path.isAbsolute(compiledFilePath)) {
       // If it starts with .next, it's relative to project root
       if (compiledFilePath.startsWith(".next/")) {
         compiledFilePath = path.resolve(projectRoot, compiledFilePath);
@@ -193,9 +210,11 @@ export async function resolveOriginalPosition(
         }
       }
     }
+    // If already absolute, just normalize it
+    else {
+      compiledFilePath = path.normalize(compiledFilePath);
+    }
 
-    // Normalize the absolute path
-    compiledFilePath = path.normalize(compiledFilePath);
     console.log("Normalized compiled file path:", compiledFilePath);
 
     // Check if the compiled file exists (for debugging)
@@ -258,6 +277,18 @@ async function resolveFromSourceMap(
     // Read the source map file
     const sourceMapContent = await fs.readFile(sourceMapPath, "utf-8");
     const sourceMap = JSON.parse(sourceMapContent);
+
+    // Handle empty source maps (common with server-side bundles)
+    if (
+      (!sourceMap.sources || sourceMap.sources.length === 0) &&
+      (!sourceMap.sections || sourceMap.sections.length === 0)
+    ) {
+      console.warn(
+        "Empty source map detected, cannot resolve position:",
+        sourceMapPath,
+      );
+      return null;
+    }
 
     // Handle sectioned source maps (turbopack uses these)
     if (sourceMap.sections) {

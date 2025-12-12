@@ -5,27 +5,23 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import fs from "fs/promises";
-import path from "path";
 import * as parser from "@babel/parser";
-import traverse from "@babel/traverse";
-import type { NodePath } from "@babel/traverse";
-import generate from "@babel/generator";
-import * as t from "@babel/types";
 import { ChatAnthropic } from "@langchain/anthropic";
 import { HumanMessage, SystemMessage } from "@langchain/core/messages";
+import {
+  validateDevMode,
+  normalizePath,
+  resolveFilePath,
+} from "@/lib/ai-editor-utils";
+import {
+  parseFile,
+  findTargetElement,
+  type ElementContext,
+} from "@/lib/ai-editor-ast";
 
 // =============================================================================
 // TYPES
 // =============================================================================
-
-interface ElementContext {
-  tagName: string;
-  textContent?: string;
-  className?: string;
-  key?: string;
-  nthOfType?: number;
-  props?: Record<string, unknown>;
-}
 
 interface EditHistoryItem {
   suggestion: string;
@@ -42,24 +38,13 @@ interface EditRequest {
   editHistory?: EditHistoryItem[];
 }
 
-interface ElementMatch {
-  node: t.JSXElement | t.JSXFragment;
-  startLine: number;
-  endLine: number;
-  score: number;
-}
-
 // =============================================================================
 // MAIN HANDLER
 // =============================================================================
 
 export async function POST(req: NextRequest) {
-  if (process.env.NODE_ENV !== "development") {
-    return NextResponse.json(
-      { success: false, error: "Development mode only" },
-      { status: 403 },
-    );
-  }
+  const devModeError = validateDevMode();
+  if (devModeError) return devModeError;
 
   try {
     const body: EditRequest = await req.json();
@@ -84,6 +69,8 @@ export async function POST(req: NextRequest) {
     }
 
     const fileContent = await fs.readFile(absolutePath, "utf-8");
+
+    console.log(`[/edit] componentName="${componentName}", filePath="${filePath}"`);
 
     // Parse the file with Babel
     const ast = parseFile(fileContent);
@@ -111,26 +98,75 @@ export async function POST(req: NextRequest) {
     console.log(
       `📍 Found element <${elementContext?.tagName || "component"}> at lines ${
         target.startLine
-      }-${target.endLine}`,
+      }-${target.endLine} (component: ${target.componentStart}-${target.componentEnd})`,
+    );
+    console.log(
+      `   Element context: tagName=${elementContext?.tagName}, nthOfType=${elementContext?.nthOfType}, textContent="${elementContext?.textContent}"`,
     );
 
     // Extract the code to modify
     const lines = fileContent.split("\n");
+
+    // Log the actual found element code for debugging
+    const foundElementCode = lines
+      .slice(target.startLine - 1, Math.min(target.startLine + 2, target.endLine))
+      .join("\n");
+    console.log(`   Found element preview:\n${foundElementCode}`);
     const targetCode = lines
       .slice(target.startLine - 1, target.endLine)
       .join("\n");
     const baseIndentation =
       lines[target.startLine - 1].match(/^(\s*)/)?.[1] || "";
 
+    // Extract the full component code with line markers for the clicked element
+    // Handle invalid component bounds
+    if (target.componentStart <= 0 || target.componentEnd === Infinity) {
+      console.error("❌ Invalid component bounds detected");
+      return NextResponse.json({
+        success: false,
+        error: `Could not determine component bounds. Component: ${target.componentStart}-${target.componentEnd}`,
+      });
+    }
+
+    const componentLines = lines.slice(
+      target.componentStart - 1,
+      target.componentEnd,
+    );
+
+    // Add line number annotations to help AI identify target
+    const annotatedLines = componentLines.map((line, idx) => {
+      const lineNum = target.componentStart + idx;
+      const isTargetStart = lineNum === target.startLine;
+      const isTargetEnd = lineNum === target.endLine;
+      const isWithinTarget = lineNum >= target.startLine && lineNum <= target.endLine;
+
+      let annotation = "";
+      if (isTargetStart && isTargetEnd) {
+        annotation = " // ← CLICKED ELEMENT (single line)";
+      } else if (isTargetStart) {
+        annotation = " // ← CLICKED ELEMENT STARTS";
+      } else if (isTargetEnd) {
+        annotation = " // ← CLICKED ELEMENT ENDS";
+      } else if (isWithinTarget) {
+        annotation = " // ← (clicked element)";
+      }
+
+      return line + annotation;
+    });
+
+    const fullComponentCode = annotatedLines.join("\n");
+
     // Generate the edit with AI
     const newCode = await generateEdit({
-      fileContent,
       targetCode,
+      fullComponentCode,
       suggestion,
       elementContext,
       baseIndentation,
       targetLine: target.startLine,
       targetEndLine: target.endLine,
+      componentStart: target.componentStart,
+      componentEnd: target.componentEnd,
       editHistory: editHistory || [],
     });
 
@@ -141,27 +177,69 @@ export async function POST(req: NextRequest) {
       });
     }
 
+    // Check if AI returned full component or just target element
+    // The AI might return both, so look for the marker anywhere in the response
+    console.log("Raw AI response length:", newCode.length);
+    console.log("Looking for // FULL_COMPONENT marker...");
+
+    const fullComponentMatch = newCode.match(/\/\/ FULL_COMPONENT\s*\n([\s\S]+)/);
+    let codeToApply = newCode;
+    let startLineToReplace = target.startLine;
+    let endLineToReplace = target.endLine;
+
+    if (fullComponentMatch) {
+      console.log("Found // FULL_COMPONENT marker, extracting full component code");
+      // Extract just the full component code after the marker
+      codeToApply = fullComponentMatch[1].trim();
+      startLineToReplace = target.componentStart;
+      endLineToReplace = target.componentEnd;
+      console.log(
+        `🔄 AI returned full component modification (lines ${startLineToReplace}-${endLineToReplace})`,
+      );
+      console.log("Extracted component code length:", codeToApply.length);
+      console.log("Extracted component code (first 300 chars):", codeToApply.substring(0, 300));
+    } else {
+      console.log("No // FULL_COMPONENT marker found, treating as target element modification");
+      console.log(
+        `🔄 AI returned target element modification (lines ${startLineToReplace}-${endLineToReplace})`,
+      );
+    }
+
+    console.log("Code to apply (first 200 chars):", codeToApply.substring(0, 200));
+
     // Validate the generated code parses correctly
-    if (!validateGeneratedCode(newCode, targetCode)) {
-      console.error("Generated code failed validation");
+    if (!validateGeneratedCode(codeToApply, targetCode, fileContent)) {
+      console.error("❌ Generated code failed validation");
+      console.error("=== Generated code START ===");
+      console.error(codeToApply);
+      console.error("=== Generated code END ===");
+      console.error(`Length: ${codeToApply.length} chars, ${codeToApply.split('\n').length} lines`);
       return NextResponse.json({
         success: false,
-        error: "Generated code is invalid",
+        error: "Generated code is invalid - check server logs for details",
       });
     }
 
     // Apply the edit
     const newLines = [...lines];
     newLines.splice(
-      target.startLine - 1,
-      target.endLine - target.startLine + 1,
-      ...newCode.split("\n"),
+      startLineToReplace - 1,
+      endLineToReplace - startLineToReplace + 1,
+      ...codeToApply.split("\n"),
     );
 
     await fs.writeFile(absolutePath, newLines.join("\n"), "utf-8");
 
     console.log(`✅ Updated ${normalizedPath}`);
-    return NextResponse.json({ success: true });
+    return NextResponse.json({
+      success: true,
+      fileSnapshot: fileContent, // Original file content for undo
+      generatedCode: codeToApply, // AI-generated code
+      modifiedLines: {
+        start: startLineToReplace,
+        end: endLineToReplace,
+      },
+    });
   } catch (error) {
     console.error("AI Editor error:", error);
     return NextResponse.json(
@@ -172,261 +250,31 @@ export async function POST(req: NextRequest) {
 }
 
 // =============================================================================
-// BABEL AST PARSING
-// =============================================================================
-
-function parseFile(content: string) {
-  try {
-    return parser.parse(content, {
-      sourceType: "module",
-      plugins: [
-        "jsx",
-        "typescript",
-        "decorators-legacy",
-        "classProperties",
-        "optionalChaining",
-        "nullishCoalescingOperator",
-      ],
-    });
-  } catch (e) {
-    console.error("Parse error:", e);
-    return null;
-  }
-}
-
-function findTargetElement(
-  ast: t.File,
-  fileContent: string,
-  options: {
-    componentName: string;
-    lineNumber: number;
-    elementContext?: ElementContext;
-  },
-): { startLine: number; endLine: number } | null {
-  const { componentName, lineNumber, elementContext } = options;
-  const matches: ElementMatch[] = [];
-
-  // First, find the component function/class
-  let componentNode: t.Node | null = null;
-  let componentStart = 0;
-  let componentEnd = Infinity;
-
-  traverse(ast, {
-    FunctionDeclaration(path: NodePath<t.FunctionDeclaration>) {
-      if (path.node.id?.name === componentName) {
-        componentNode = path.node;
-        componentStart = path.node.loc?.start.line || 0;
-        componentEnd = path.node.loc?.end.line || Infinity;
-      }
-    },
-    VariableDeclarator(path: NodePath<t.VariableDeclarator>) {
-      if (t.isIdentifier(path.node.id) && path.node.id.name === componentName) {
-        componentNode = path.node;
-        const parent = path.parentPath.parent;
-        componentStart = parent?.loc?.start.line || 0;
-        componentEnd = parent?.loc?.end.line || Infinity;
-      }
-    },
-    ExportDefaultDeclaration(path: NodePath<t.ExportDefaultDeclaration>) {
-      if (t.isFunctionDeclaration(path.node.declaration)) {
-        const funcName = path.node.declaration.id?.name;
-        if (funcName === componentName || !funcName) {
-          componentNode = path.node;
-          componentStart = path.node.loc?.start.line || 0;
-          componentEnd = path.node.loc?.end.line || Infinity;
-        }
-      }
-    },
-  });
-
-  // Find JSX elements within the component
-  traverse(ast, {
-    JSXElement(path: NodePath<t.JSXElement>) {
-      const loc = path.node.loc;
-      if (!loc) return;
-
-      const startLine = loc.start.line;
-      const endLine = loc.end.line;
-
-      // Must be within component bounds
-      if (startLine < componentStart || endLine > componentEnd) return;
-
-      // If we have element context, match against it
-      if (elementContext) {
-        const score = scoreElementMatch(path.node, elementContext, fileContent);
-        if (score > 0) {
-          matches.push({ node: path.node, startLine, endLine, score });
-        }
-      } else if (Math.abs(startLine - lineNumber) <= 5) {
-        // Fallback: find element near the hint line
-        matches.push({
-          node: path.node,
-          startLine,
-          endLine,
-          score: 100 - Math.abs(startLine - lineNumber),
-        });
-      }
-    },
-  });
-
-  if (matches.length === 0) {
-    // Fallback: return component bounds
-    if (componentNode && componentStart > 0) {
-      return { startLine: componentStart, endLine: componentEnd };
-    }
-    return null;
-  }
-
-  // Handle nthOfType
-  if (elementContext?.nthOfType && elementContext.tagName) {
-    const sameTagMatches = matches.filter((m) => {
-      if (!t.isJSXElement(m.node)) return false;
-      const opening = m.node.openingElement;
-      if (t.isJSXIdentifier(opening.name)) {
-        return opening.name.name === elementContext.tagName;
-      }
-      return false;
-    });
-
-    if (sameTagMatches.length >= elementContext.nthOfType) {
-      const target = sameTagMatches[elementContext.nthOfType - 1];
-      return { startLine: target.startLine, endLine: target.endLine };
-    }
-  }
-
-  // Return highest scoring match
-  matches.sort((a, b) => b.score - a.score);
-  const best = matches[0];
-  return { startLine: best.startLine, endLine: best.endLine };
-}
-
-function scoreElementMatch(
-  node: t.JSXElement,
-  context: ElementContext,
-  fileContent: string,
-): number {
-  let score = 0;
-  const opening = node.openingElement;
-
-  // Check tag name
-  if (t.isJSXIdentifier(opening.name)) {
-    if (opening.name.name === context.tagName) {
-      score += 50;
-    } else {
-      return 0; // Tag must match
-    }
-  } else if (t.isJSXMemberExpression(opening.name)) {
-    // Handle things like Motion.div
-    const fullName = getJSXMemberName(opening.name);
-    if (
-      fullName === context.tagName ||
-      fullName.endsWith(`.${context.tagName}`)
-    ) {
-      score += 50;
-    } else {
-      return 0;
-    }
-  }
-
-  // Check className
-  if (context.className) {
-    const classAttr = opening.attributes.find(
-      (attr: t.JSXAttribute | t.JSXSpreadAttribute) =>
-        t.isJSXAttribute(attr) &&
-        t.isJSXIdentifier(attr.name) &&
-        attr.name.name === "className",
-    );
-    if (classAttr && t.isJSXAttribute(classAttr)) {
-      const classValue = getAttributeValue(classAttr);
-      if (
-        classValue &&
-        context.className.split(/\s+/).some((c) => classValue.includes(c))
-      ) {
-        score += 20;
-      }
-    }
-  }
-
-  // Check text content
-  if (context.textContent && node.loc) {
-    const elementCode = fileContent
-      .split("\n")
-      .slice(node.loc.start.line - 1, node.loc.end.line)
-      .join("\n");
-    const normalizedContent = context.textContent.toLowerCase().trim();
-    const normalizedElement = elementCode.toLowerCase();
-    if (normalizedElement.includes(normalizedContent)) {
-      score += 30;
-    }
-  }
-
-  // Check props
-  if (context.props) {
-    for (const [key, value] of Object.entries(context.props)) {
-      if (key.startsWith("_")) continue;
-      const attr = opening.attributes.find(
-        (a: t.JSXAttribute | t.JSXSpreadAttribute) =>
-          t.isJSXAttribute(a) &&
-          t.isJSXIdentifier(a.name) &&
-          a.name.name === key,
-      );
-      if (attr) {
-        score += 5;
-        if (typeof value === "string" && t.isJSXAttribute(attr)) {
-          const attrValue = getAttributeValue(attr);
-          if (attrValue === value) score += 10;
-        }
-      }
-    }
-  }
-
-  return score;
-}
-
-function getJSXMemberName(node: t.JSXMemberExpression): string {
-  if (t.isJSXIdentifier(node.object)) {
-    return `${node.object.name}.${node.property.name}`;
-  }
-  if (t.isJSXMemberExpression(node.object)) {
-    return `${getJSXMemberName(node.object)}.${node.property.name}`;
-  }
-  return node.property.name;
-}
-
-function getAttributeValue(attr: t.JSXAttribute): string | null {
-  if (!attr.value) return null;
-  if (t.isStringLiteral(attr.value)) return attr.value.value;
-  if (
-    t.isJSXExpressionContainer(attr.value) &&
-    t.isStringLiteral(attr.value.expression)
-  ) {
-    return attr.value.expression.value;
-  }
-  return null;
-}
-
-// =============================================================================
 // AI EDIT GENERATION
 // =============================================================================
 
 async function generateEdit(options: {
-  fileContent: string;
   targetCode: string;
+  fullComponentCode: string;
   suggestion: string;
   elementContext?: ElementContext;
   baseIndentation: string;
   targetLine: number;
   targetEndLine: number;
+  componentStart: number;
+  componentEnd: number;
   editHistory: EditHistoryItem[];
 }): Promise<string | null> {
   const {
-    fileContent,
     targetCode,
+    fullComponentCode,
     suggestion,
     elementContext,
     baseIndentation,
     targetLine,
     targetEndLine,
+    componentStart,
+    componentEnd,
     editHistory,
   } = options;
 
@@ -440,16 +288,28 @@ async function generateEdit(options: {
     temperature: 0,
   });
 
-  const systemPrompt = `You are a precise code editor. You modify React/JSX code exactly as requested.
+  const systemPrompt = `You are a precise code editor for React/JSX components.
+
+WHAT YOU'LL SEE:
+- Full component code with line annotations
+- The clicked element is marked with "// ← CLICKED ELEMENT STARTS" and "// ← CLICKED ELEMENT ENDS"
+- Lines within the element have "// ← (clicked element)"
+- These are just annotations to help you - they are NOT part of the actual code
+
+YOUR TASK:
+Modify ONLY the marked element (unless the request requires changing its parent/wrapper).
+
+OUTPUT:
+- Just the modified element code (WITHOUT the annotation comments)
+- OR if broader changes needed: "// FULL_COMPONENT\\n" + complete modified component (WITHOUT annotation comments)
 
 RULES:
-1. Output ONLY the modified code - no explanations, no markdown fences, no commentary
-2. Preserve exact indentation (base: "${baseIndentation}")
-3. Keep the same code structure - same opening/closing tags and braces
-4. Make minimal changes to accomplish the request
-5. Output must be valid JSX that can replace the original directly
-6. Never duplicate attributes (especially style, className)
-7. Preserve all existing functionality unless explicitly asked to change it`;
+- Output ONLY code, no explanations
+- No markdown fences
+- Do NOT include the "// ← CLICKED ELEMENT" annotation comments in your output
+- Preserve indentation
+- Make minimal changes
+- Do NOT modify unrelated elements`;
 
   let userPrompt = "";
 
@@ -462,27 +322,17 @@ RULES:
     userPrompt += "\n";
   }
 
-  userPrompt += `Modify this code:
+  // Show full component with annotations
+  userPrompt += `Component (clicked element is annotated with "// ← CLICKED ELEMENT" comments):
 
 \`\`\`jsx
-${targetCode}
+${fullComponentCode}
 \`\`\`
 
-${
-  elementContext
-    ? `Target: <${elementContext.tagName}>${
-        elementContext.textContent
-          ? ` containing "${elementContext.textContent}"`
-          : ""
-      }`
-    : ""
-}
+User request: "${suggestion}"
+${editHistory.length > 0 ? "\n(Build upon previous changes)" : ""}
 
-${editHistory.length > 0 ? "New request" : "Request"}: ${suggestion}
-
-${editHistory.length > 0 ? "Build upon the previous changes and apply this new modification." : ""}
-
-Output the modified code only:`;
+Modify the annotated element to fulfill this request. Remember: do NOT include the annotation comments in your output.`;
 
   try {
     const response = await model.invoke([
@@ -506,6 +356,14 @@ Output the modified code only:`;
 }
 
 function cleanGeneratedCode(code: string, baseIndentation: string): string {
+  // Check if this is a full component modification (preserve the marker)
+  const isFullComponent = code.trim().startsWith("// FULL_COMPONENT");
+  let marker = "";
+  if (isFullComponent) {
+    marker = "// FULL_COMPONENT\n";
+    code = code.replace(/^\/\/ FULL_COMPONENT\n?/, "");
+  }
+
   // Remove markdown fences
   code = code
     .replace(/^```[\w]*\n?/gm, "")
@@ -518,35 +376,70 @@ function cleanGeneratedCode(code: string, baseIndentation: string): string {
     .replace(/\s*(Done|Complete|That'?s? it)\.?$/i, "")
     .trim();
 
+  // Remove annotation comments that we added for the AI
+  code = code
+    .replace(/\s*\/\/ ← CLICKED ELEMENT STARTS/g, "")
+    .replace(/\s*\/\/ ← CLICKED ELEMENT ENDS/g, "")
+    .replace(/\s*\/\/ ← CLICKED ELEMENT \(single line\)/g, "")
+    .replace(/\s*\/\/ ← \(clicked element\)/g, "")
+    .trim();
+
   if (!code) return "";
 
-  // Fix indentation
-  const lines = code.split("\n");
-  const firstLineIndent = lines[0]?.match(/^(\s*)/)?.[1] || "";
-  const indentDiff = baseIndentation.length - firstLineIndent.length;
+  // Fix indentation (only for non-full-component, since full component has its own indentation)
+  if (!isFullComponent) {
+    const lines = code.split("\n");
+    const firstLineIndent = lines[0]?.match(/^(\s*)/)?.[1] || "";
+    const indentDiff = baseIndentation.length - firstLineIndent.length;
 
-  if (indentDiff !== 0) {
-    for (let i = 0; i < lines.length; i++) {
-      if (lines[i].trim()) {
-        const currentIndent = lines[i].match(/^(\s*)/)?.[1] || "";
-        const newIndentLength = Math.max(0, currentIndent.length + indentDiff);
-        lines[i] = " ".repeat(newIndentLength) + lines[i].trimStart();
+    if (indentDiff !== 0) {
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].trim()) {
+          const currentIndent = lines[i].match(/^(\s*)/)?.[1] || "";
+          const newIndentLength = Math.max(
+            0,
+            currentIndent.length + indentDiff,
+          );
+          lines[i] = " ".repeat(newIndentLength) + lines[i].trimStart();
+        }
       }
+      code = lines.join("\n");
     }
   }
 
-  return lines.join("\n");
+  return marker + code;
 }
 
-function validateGeneratedCode(newCode: string, originalCode: string): boolean {
+function validateGeneratedCode(newCode: string, originalCode: string, fileContent?: string): boolean {
   // Try to parse the new code as JSX
   try {
-    // Wrap in a function to make it valid
-    const wrapped = `function _() { return (${newCode}); }`;
-    parser.parse(wrapped, {
-      sourceType: "module",
-      plugins: ["jsx", "typescript"],
-    });
+    // Check if it's a full component/function declaration
+    const isFullComponent = /^(export\s+)?(default\s+)?function\s+\w+/.test(newCode.trim()) ||
+                           /^(export\s+)?(default\s+)?const\s+\w+\s*=/.test(newCode.trim());
+
+    if (isFullComponent) {
+      // For full components, include any interface/type definitions from the original file
+      let codeToValidate = newCode;
+      if (fileContent) {
+        const interfaceMatches = fileContent.match(/^(interface|type)\s+\w+[^}]*\}/gm);
+        if (interfaceMatches) {
+          codeToValidate = interfaceMatches.join('\n\n') + '\n\n' + newCode;
+        }
+      }
+
+      // Parse as a full module
+      parser.parse(codeToValidate, {
+        sourceType: "module",
+        plugins: ["jsx", "typescript"],
+      });
+    } else {
+      // Wrap in a function to make it valid
+      const wrapped = `function _() { return (${newCode}); }`;
+      parser.parse(wrapped, {
+        sourceType: "module",
+        plugins: ["jsx", "typescript"],
+      });
+    }
   } catch (e) {
     console.error("Generated code parse error:", e);
     return false;
@@ -574,32 +467,4 @@ function validateGeneratedCode(newCode: string, originalCode: string): boolean {
 // =============================================================================
 // UTILITIES
 // =============================================================================
-
-function normalizePath(filePath: string): string {
-  return filePath
-    .replace(/^webpack-internal:\/\/\/\([^)]+\)\/\.?/, "")
-    .replace(/^webpack:\/\/[^/]*\//, "")
-    .replace(/^\.\//, "")
-    .replace(/\?.*$/, "");
-}
-
-async function resolveFilePath(
-  projectRoot: string,
-  normalizedPath: string,
-): Promise<string | null> {
-  const candidates = [
-    path.resolve(projectRoot, normalizedPath),
-    path.resolve(projectRoot, "src", normalizedPath),
-    path.resolve(projectRoot, "app", normalizedPath),
-  ];
-
-  for (const candidate of candidates) {
-    if (!candidate.startsWith(projectRoot)) continue;
-    try {
-      await fs.access(candidate);
-      return candidate;
-    } catch {}
-  }
-
-  return null;
-}
+// (Path utilities moved to @/lib/ai-editor-utils)

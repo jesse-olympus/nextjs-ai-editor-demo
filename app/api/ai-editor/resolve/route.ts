@@ -4,18 +4,15 @@
 // =============================================================================
 
 import { NextRequest, NextResponse } from "next/server";
+import { validateDevMode } from "@/lib/ai-editor-utils";
 import {
   parseDebugStack,
   resolveOriginalPosition,
 } from "@/lib/source-map-resolver";
 
 export async function POST(req: NextRequest) {
-  if (process.env.NODE_ENV !== "development") {
-    return NextResponse.json(
-      { success: false, error: "Dev only" },
-      { status: 403 },
-    );
-  }
+  const devModeError = validateDevMode();
+  if (devModeError) return devModeError;
 
   try {
     const body = await req.json();

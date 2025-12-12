@@ -1,0 +1,343 @@
+// =============================================================================
+// FILE: lib/ai-editor-ast.ts
+// Shared AST parsing and element matching utilities for AI editor
+// =============================================================================
+
+import * as parser from "@babel/parser";
+import traverse from "@babel/traverse";
+import type { NodePath } from "@babel/traverse";
+import * as t from "@babel/types";
+
+// =============================================================================
+// TYPES
+// =============================================================================
+
+export interface ElementContext {
+  tagName: string;
+  textContent?: string;
+  className?: string;
+  key?: string;
+  nthOfType?: number;
+  props?: Record<string, unknown>;
+}
+
+export interface ElementMatch {
+  node: t.JSXElement | t.JSXFragment;
+  startLine: number;
+  endLine: number;
+  score: number;
+}
+
+export interface TargetElementResult {
+  startLine: number;
+  endLine: number;
+  componentStart: number;
+  componentEnd: number;
+}
+
+// =============================================================================
+// PARSING
+// =============================================================================
+
+/**
+ * Parse a file with Babel (TypeScript + JSX)
+ */
+export function parseFile(content: string): t.File | null {
+  try {
+    return parser.parse(content, {
+      sourceType: "module",
+      plugins: [
+        "jsx",
+        "typescript",
+        "decorators-legacy",
+        "classProperties",
+        "optionalChaining",
+        "nullishCoalescingOperator",
+      ],
+    });
+  } catch (e) {
+    console.error("Parse error:", e);
+    return null;
+  }
+}
+
+// =============================================================================
+// ELEMENT FINDING
+// =============================================================================
+
+/**
+ * Find the target element in the AST
+ */
+export function findTargetElement(
+  ast: t.File,
+  fileContent: string,
+  options: {
+    componentName: string;
+    lineNumber: number;
+    elementContext?: ElementContext;
+  },
+): TargetElementResult | null {
+  const { componentName, lineNumber, elementContext } = options;
+  const matches: ElementMatch[] = [];
+
+  // First, find the component function/class
+  let componentNode: t.Node | null = null;
+  let componentStart = 0;
+  let componentEnd = Infinity;
+  let fallbackExportDefault: { node: t.Node; start: number; end: number } | null =
+    null;
+
+  traverse(ast, {
+    FunctionDeclaration(path: NodePath<t.FunctionDeclaration>) {
+      if (path.node.id?.name === componentName) {
+        componentNode = path.node;
+        componentStart = path.node.loc?.start.line || 0;
+        componentEnd = path.node.loc?.end.line || Infinity;
+      }
+    },
+    VariableDeclarator(path: NodePath<t.VariableDeclarator>) {
+      if (
+        t.isIdentifier(path.node.id) &&
+        path.node.id.name === componentName
+      ) {
+        componentNode = path.node;
+        const parent = path.parentPath.parent;
+        componentStart = parent?.loc?.start.line || 0;
+        componentEnd = parent?.loc?.end.line || Infinity;
+      }
+    },
+    ExportDefaultDeclaration(path: NodePath<t.ExportDefaultDeclaration>) {
+      if (t.isFunctionDeclaration(path.node.declaration)) {
+        const funcName = path.node.declaration.id?.name;
+        if (funcName === componentName || !funcName) {
+          componentNode = path.node;
+          componentStart = path.node.loc?.start.line || 0;
+          componentEnd = path.node.loc?.end.line || Infinity;
+        } else if (!componentNode) {
+          // Store as fallback if we don't find an exact match
+          fallbackExportDefault = {
+            node: path.node,
+            start: path.node.loc?.start.line || 0,
+            end: path.node.loc?.end.line || Infinity,
+          };
+        }
+      }
+    },
+  });
+
+  // If we didn't find the component by name, use the export default as fallback
+  if (!componentNode && fallbackExportDefault !== null) {
+    const fallback = fallbackExportDefault as { node: t.Node; start: number; end: number };
+    console.log(
+      `⚠️  Component "${componentName}" not found, using export default function as fallback`,
+    );
+    componentNode = fallback.node;
+    componentStart = fallback.start;
+    componentEnd = fallback.end;
+  }
+
+  // Find JSX elements within the component
+  const allElementsByTag: Map<string, ElementMatch[]> = new Map();
+  traverse(ast, {
+    JSXElement(path: NodePath<t.JSXElement>) {
+      const loc = path.node.loc;
+      if (!loc) return;
+
+      const startLine = loc.start.line;
+      const endLine = loc.end.line;
+
+      // Must be within component bounds
+      if (startLine < componentStart || endLine > componentEnd) return;
+
+      // Track ALL elements by tag name for nthOfType matching
+      const opening = path.node.openingElement;
+      if (t.isJSXIdentifier(opening.name)) {
+        const tagName = opening.name.name;
+        if (!allElementsByTag.has(tagName)) {
+          allElementsByTag.set(tagName, []);
+        }
+        allElementsByTag
+          .get(tagName)!
+          .push({ node: path.node, startLine, endLine, score: 0 });
+      }
+
+      // If we have element context, match against it
+      if (elementContext) {
+        const score = scoreElementMatch(path.node, elementContext, fileContent);
+        if (score > 0) {
+          matches.push({ node: path.node, startLine, endLine, score });
+        }
+      } else if (Math.abs(startLine - lineNumber) <= 5) {
+        // Fallback: find element near the hint line
+        matches.push({
+          node: path.node,
+          startLine,
+          endLine,
+          score: 100 - Math.abs(startLine - lineNumber),
+        });
+      }
+    },
+  });
+
+  if (matches.length === 0) {
+    // Fallback: return component bounds
+    if (componentNode && componentStart > 0) {
+      return {
+        startLine: componentStart,
+        endLine: componentEnd,
+        componentStart,
+        componentEnd,
+      };
+    }
+    return null;
+  }
+
+  // Handle nthOfType - use ALL elements of that tag, not just scored matches
+  if (elementContext?.nthOfType && elementContext.tagName) {
+    const allOfTag = allElementsByTag.get(elementContext.tagName);
+    if (allOfTag && allOfTag.length >= elementContext.nthOfType) {
+      const target = allOfTag[elementContext.nthOfType - 1];
+      console.log(
+        `   Using nthOfType=${elementContext.nthOfType}: found ${allOfTag.length} <${elementContext.tagName}> elements`,
+      );
+      return {
+        startLine: target.startLine,
+        endLine: target.endLine,
+        componentStart,
+        componentEnd,
+      };
+    } else {
+      console.log(
+        `   nthOfType=${elementContext.nthOfType} but only found ${allOfTag?.length || 0} <${elementContext.tagName}> elements`,
+      );
+    }
+  }
+
+  // Return highest scoring match
+  matches.sort((a, b) => b.score - a.score);
+  const best = matches[0];
+  return {
+    startLine: best.startLine,
+    endLine: best.endLine,
+    componentStart,
+    componentEnd,
+  };
+}
+
+// =============================================================================
+// ELEMENT MATCHING
+// =============================================================================
+
+/**
+ * Score an element match against the provided context
+ */
+export function scoreElementMatch(
+  node: t.JSXElement,
+  context: ElementContext,
+  fileContent: string,
+): number {
+  let score = 0;
+  const opening = node.openingElement;
+
+  // Check tag name
+  if (t.isJSXIdentifier(opening.name)) {
+    if (opening.name.name === context.tagName) {
+      score += 50;
+    } else {
+      return 0; // Tag must match
+    }
+  } else if (t.isJSXMemberExpression(opening.name)) {
+    // Handle things like Motion.div
+    const fullName = getJSXMemberName(opening.name);
+    if (
+      fullName === context.tagName ||
+      fullName.endsWith(`.${context.tagName}`)
+    ) {
+      score += 50;
+    } else {
+      return 0;
+    }
+  }
+
+  // Check className
+  if (context.className) {
+    const classAttr = opening.attributes.find(
+      (attr: t.JSXAttribute | t.JSXSpreadAttribute) =>
+        t.isJSXAttribute(attr) &&
+        t.isJSXIdentifier(attr.name) &&
+        attr.name.name === "className",
+    );
+    if (classAttr && t.isJSXAttribute(classAttr)) {
+      const classValue = getAttributeValue(classAttr);
+      if (
+        classValue &&
+        context.className.split(/\s+/).some((c) => classValue.includes(c))
+      ) {
+        score += 20;
+      }
+    }
+  }
+
+  // Check text content
+  if (context.textContent && node.loc) {
+    const elementCode = fileContent
+      .split("\n")
+      .slice(node.loc.start.line - 1, node.loc.end.line)
+      .join("\n");
+    const normalizedContent = context.textContent.toLowerCase().trim();
+    const normalizedElement = elementCode.toLowerCase();
+    if (normalizedElement.includes(normalizedContent)) {
+      score += 30;
+    }
+  }
+
+  // Check props
+  if (context.props) {
+    for (const [key, value] of Object.entries(context.props)) {
+      if (key.startsWith("_")) continue;
+      const attr = opening.attributes.find(
+        (a: t.JSXAttribute | t.JSXSpreadAttribute) =>
+          t.isJSXAttribute(a) &&
+          t.isJSXIdentifier(a.name) &&
+          a.name.name === key,
+      );
+      if (attr) {
+        score += 5;
+        if (typeof value === "string" && t.isJSXAttribute(attr)) {
+          const attrValue = getAttributeValue(attr);
+          if (attrValue === value) score += 10;
+        }
+      }
+    }
+  }
+
+  return score;
+}
+
+/**
+ * Get the full name of a JSX member expression (e.g., "Motion.div")
+ */
+export function getJSXMemberName(node: t.JSXMemberExpression): string {
+  if (t.isJSXIdentifier(node.object)) {
+    return `${node.object.name}.${node.property.name}`;
+  }
+  if (t.isJSXMemberExpression(node.object)) {
+    return `${getJSXMemberName(node.object)}.${node.property.name}`;
+  }
+  return node.property.name;
+}
+
+/**
+ * Get the value of a JSX attribute
+ */
+export function getAttributeValue(attr: t.JSXAttribute): string | null {
+  if (!attr.value) return null;
+  if (t.isStringLiteral(attr.value)) return attr.value.value;
+  if (
+    t.isJSXExpressionContainer(attr.value) &&
+    t.isStringLiteral(attr.value.expression)
+  ) {
+    return attr.value.expression.value;
+  }
+  return null;
+}

@@ -8,6 +8,13 @@ import React, {
   useEffect,
   ReactNode,
 } from "react";
+import { AIEditorStorage, type PersistedSession } from "./ai-editor-storage";
+
+// =============================================================================
+// FEATURE FLAGS
+// =============================================================================
+
+const ENABLE_SESSION_PERSISTENCE = false; // TODO: Enable when fully tested
 
 // =============================================================================
 // TYPES
@@ -43,6 +50,14 @@ const inflightSourceResolutions = new Map<
   Promise<ResolvedSourceInfo | null>
 >();
 
+function inferComponentNameFromPath(filePath: string): string {
+  // Extract component name from file path
+  // e.g., "components/ProductCard.tsx" -> "ProductCard"
+  const fileName = filePath.split("/").pop() || "";
+  const nameWithoutExt = fileName.replace(/\.(tsx?|jsx?)$/, "");
+  return nameWithoutExt.charAt(0).toUpperCase() + nameWithoutExt.slice(1);
+}
+
 async function resolveSourceLocation(
   source: SourceLocation,
 ): Promise<SourceLocation | null> {
@@ -59,7 +74,12 @@ async function resolveSourceLocation(
   const cacheKey = source.debugStack;
   const cached = sourceResolutionCache.get(cacheKey);
   if (cached) {
-    return { ...source, ...cached };
+    const resolved = { ...source, ...cached };
+    // If component name is Unknown, infer from resolved file path
+    if (resolved.componentName === "Unknown" && resolved.filePath) {
+      resolved.componentName = inferComponentNameFromPath(resolved.filePath);
+    }
+    return resolved;
   }
 
   let inflight = inflightSourceResolutions.get(cacheKey);
@@ -78,7 +98,8 @@ async function resolveSourceLocation(
             "for stack:",
             cacheKey.substring(0, 200),
           );
-          return null;
+          // Fallback: Try to infer file path from component name
+          return inferFilePathFromComponentName(source.componentName);
         }
         const data = await res.json();
         if (data?.success && data.filePath && data.lineNumber) {
@@ -94,11 +115,13 @@ async function resolveSourceLocation(
           return resolved;
         }
         console.warn("Resolve API returned unsuccessful response:", data);
-        return null;
+        // Fallback: Try to infer file path from component name
+        return inferFilePathFromComponentName(source.componentName);
       })
       .catch((err) => {
         console.error("Error calling resolve API:", err);
-        return null;
+        // Fallback: Try to infer file path from component name
+        return inferFilePathFromComponentName(source.componentName);
       })
       .finally(() => {
         inflightSourceResolutions.delete(cacheKey);
@@ -110,12 +133,62 @@ async function resolveSourceLocation(
   const resolvedInfo = await inflight;
   if (!resolvedInfo) return null;
 
-  return {
+  const resolved = {
     ...source,
     filePath: resolvedInfo.filePath,
     lineNumber: resolvedInfo.lineNumber,
     columnNumber: resolvedInfo.columnNumber,
   };
+
+  // If component name is Unknown, infer from resolved file path
+  if (resolved.componentName === "Unknown" && resolved.filePath) {
+    resolved.componentName = inferComponentNameFromPath(resolved.filePath);
+  }
+
+  return resolved;
+}
+
+async function inferFilePathFromComponentName(
+  componentName: string,
+): Promise<ResolvedSourceInfo | null> {
+  if (!componentName || componentName === "Unknown") return null;
+
+  // Try common locations for components
+  const possiblePaths = [
+    `components/${componentName}.tsx`,
+    `components/${componentName}.jsx`,
+    `app/${componentName}.tsx`,
+    `app/${componentName}.jsx`,
+    `src/components/${componentName}.tsx`,
+    `src/components/${componentName}.jsx`,
+  ];
+
+  // Check which file exists by trying to read it
+  for (const tryPath of possiblePaths) {
+    try {
+      const response = await fetch(
+        `/api/ai-editor/absolute-path?path=${encodeURIComponent(tryPath)}`,
+      );
+      if (response.ok) {
+        const data = await response.json();
+        if (data.success) {
+          console.log(
+            `Inferred file path for ${componentName}: ${tryPath}`,
+          );
+          return {
+            filePath: tryPath,
+            lineNumber: 1,
+            columnNumber: 0,
+          };
+        }
+      }
+    } catch (err) {
+      // Continue trying other paths
+    }
+  }
+
+  console.warn(`Could not infer file path for component: ${componentName}`);
+  return null;
 }
 
 interface FiberNode {
@@ -136,10 +209,19 @@ interface FiberNode {
 }
 
 interface EditHistoryItem {
+  id: string; // Unique identifier for each edit
   suggestion: string;
   success: boolean;
   error?: string;
   timestamp: number;
+  // Undo support
+  fileSnapshot?: string; // File content BEFORE this edit
+  modifiedLines?: {
+    // Lines that were changed
+    start: number;
+    end: number;
+  };
+  generatedCode?: string; // AI-generated code
 }
 
 interface EditorContextType {
@@ -149,7 +231,9 @@ interface EditorContextType {
   setSelectedSource: (el: SourceLocation | null) => void;
   selectedDOMElement: Element | null;
   isLoading: boolean;
+  setIsLoading: (loading: boolean) => void;
   editHistory: EditHistoryItem[];
+  setEditHistory: React.Dispatch<React.SetStateAction<EditHistoryItem[]>>;
   submitEdit: (
     suggestion: string,
   ) => Promise<{ success: boolean; error?: string }>;
@@ -252,12 +336,27 @@ function countNthOfType(element: Element, tagName: string): number {
   if (!boundary) boundary = element.parentElement;
   if (!boundary) return 1;
 
-  const sameTagElements = boundary.querySelectorAll(tagName);
+  // Get all matching elements INCLUDING the boundary itself
+  const sameTagElements: Element[] = [];
+
+  // Check if boundary itself matches
+  if (boundary.tagName.toLowerCase() === tagName.toLowerCase()) {
+    sameTagElements.push(boundary);
+  }
+
+  // Add all descendants that match
+  sameTagElements.push(...Array.from(boundary.querySelectorAll(tagName)));
+
   let count = 1;
   for (const el of sameTagElements) {
     if (el === element) break;
     count++;
   }
+
+  console.log(
+    `[countNthOfType] tagName=${tagName}, found ${sameTagElements.length} elements (including boundary), this is #${count}`,
+  );
+
   return count;
 }
 
@@ -307,18 +406,6 @@ function findSourceFromFiber(
   let current: FiberNode | null = fiber;
   const visited = new Set<FiberNode>();
 
-  const nextJSInternals = [
-    "SegmentViewNode",
-    "LayoutRouterContext",
-    "InnerLayoutRouter",
-    "RedirectErrorBoundary",
-    "RedirectBoundary",
-    "ErrorBoundary",
-    "LoadingBoundary",
-    "ScrollAndFocusHandler",
-    "TemplateContext",
-  ];
-
   while (current && !visited.has(current)) {
     visited.add(current);
 
@@ -332,21 +419,44 @@ function findSourceFromFiber(
       const filePath = cleanPath(sourceData.fileName);
 
       if (!shouldSkip(filePath)) {
-        const componentName = getComponentName(current);
+        // Walk up to find the nearest user component (skip Next.js internals)
+        let componentFiber: FiberNode | null = current;
+        while (componentFiber) {
+          if (isUserComponent(componentFiber)) {
+            const componentName = getComponentName(componentFiber);
 
-        if (!nextJSInternals.includes(componentName)) {
-          // Capture the raw _debugStack for server-side source map resolution
-          const rawDebugStack = current._debugStack
-            ? String(current._debugStack.stack || current._debugStack)
-            : undefined;
+            // Skip Next.js internal components
+            const isNextJSInternal = [
+              "Segment",
+              "Boundary",
+              "Router",
+              "Handler",
+              "Context",
+              "Layout",
+              "Template",
+              "Scroll",
+              "Focus",
+              "Loading",
+              "Error",
+            ].some((pattern) => componentName.includes(pattern));
 
-          return {
-            filePath,
-            lineNumber: sourceData.lineNumber || 1,
-            columnNumber: sourceData.columnNumber || 0,
-            componentName,
-            debugStack: rawDebugStack,
-          };
+            if (!isNextJSInternal) {
+              // Capture the raw _debugStack for server-side source map resolution
+              const rawDebugStack = current._debugStack
+                ? String(current._debugStack.stack || current._debugStack)
+                : undefined;
+
+              return {
+                filePath,
+                lineNumber: sourceData.lineNumber || 1,
+                columnNumber: sourceData.columnNumber || 0,
+                componentName,
+                debugStack: rawDebugStack,
+              };
+            }
+          }
+          componentFiber =
+            componentFiber.return || componentFiber._debugOwner || null;
         }
       }
     }
@@ -502,6 +612,9 @@ export function AIEditorProvider({
   );
   const [isLoading, setIsLoading] = useState(false);
   const [editHistory, setEditHistory] = useState<EditHistoryItem[]>([]);
+  const [showStaleWarning, setShowStaleWarning] = useState(false);
+  const [staleSession, setStaleSession] = useState<PersistedSession | null>(null);
+  const [hasActiveSession, setHasActiveSession] = useState(false);
 
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
@@ -517,6 +630,70 @@ export function AIEditorProvider({
     window.addEventListener("keydown", handleKey);
     return () => window.removeEventListener("keydown", handleKey);
   }, []);
+
+  // Auto-restore last session on mount
+  useEffect(() => {
+    if (!ENABLE_SESSION_PERSISTENCE) return;
+    if (typeof window === "undefined") return;
+
+    const lastSession = AIEditorStorage.getLastActiveSession();
+    if (!lastSession) return;
+
+    setHasActiveSession(true);
+
+    // Validate session
+    fetch("/api/ai-editor/validate-session", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        filePath: lastSession.sourceLocation.filePath,
+        lastKnownHash: lastSession.fileValidation.lastKnownHash,
+        lastKnownSize: lastSession.fileValidation.lastKnownSize,
+      }),
+    })
+      .then((r) => r.json())
+      .then((result) => {
+        if (!result.isValid) {
+          setStaleSession(lastSession);
+          setShowStaleWarning(true);
+        } else {
+          restoreSession(lastSession);
+        }
+      })
+      .catch((err) => {
+        console.error("Session validation failed:", err);
+        // On error, show warning (safer than auto-restore)
+        setStaleSession(lastSession);
+        setShowStaleWarning(true);
+      });
+  }, []);
+
+  const restoreSession = useCallback(async (session: PersistedSession) => {
+    const sourceLocation = session.sourceLocation;
+
+    setSelectedSource(sourceLocation);
+    setEditHistory(session.editHistory);
+
+    // Trigger async source resolution if needed
+    if (sourceLocation.debugStack) {
+      const resolved = await resolveSourceLocation(sourceLocation);
+      if (resolved) {
+        setSelectedSource(resolved);
+      }
+    }
+  }, []);
+
+  const handleClearSession = useCallback(() => {
+    if (selectedSource) {
+      AIEditorStorage.deleteSession(
+        selectedSource.filePath,
+        selectedSource.componentName
+      );
+      setHasActiveSession(false);
+      setSelectedSource(null);
+      setEditHistory([]);
+    }
+  }, [selectedSource]);
 
   const submitEdit = useCallback(
     async (suggestion: string) => {
@@ -546,23 +723,61 @@ export function AIEditorProvider({
         });
         const result = await res.json();
 
+        // Generate unique ID for this edit
+        const editId =
+          Date.now().toString(36) + Math.random().toString(36).substring(2);
+
+        // Create new history item
+        const newHistoryItem = {
+          id: editId,
+          suggestion,
+          success: result.success,
+          error: result.error,
+          timestamp: Date.now(),
+          fileSnapshot: result.fileSnapshot,
+          generatedCode: result.generatedCode,
+          modifiedLines: result.modifiedLines,
+        };
+
         // Add to history
-        setEditHistory((prev) => [
-          ...prev,
-          {
-            suggestion,
-            success: result.success,
-            error: result.error,
-            timestamp: Date.now(),
-          },
-        ]);
+        setEditHistory((prev) => [...prev, newHistoryItem]);
+
+        // Save session to localStorage
+        if (ENABLE_SESSION_PERSISTENCE && selectedSource && result.fileSnapshot) {
+          try {
+            const hash = await AIEditorStorage.hashFileContent(result.fileSnapshot);
+            const session: PersistedSession = {
+              sessionId: `${selectedSource.filePath}#${selectedSource.componentName}`,
+              version: "1.0.0",
+              lastModified: Date.now(),
+              sourceLocation: selectedSource,
+              editHistory: [...editHistory, newHistoryItem],
+              fileValidation: {
+                lastKnownHash: hash,
+                lastKnownSize: result.fileSnapshot.length,
+                lastEditTimestamp: Date.now(),
+              },
+              uiState: {
+                currentSuggestion: "", // Clear after successful edit
+                modalWasOpen: true,
+              },
+            };
+            AIEditorStorage.saveSession(session);
+            setHasActiveSession(true);
+          } catch (e) {
+            console.error("Failed to save session:", e);
+          }
+        }
 
         return result;
       } catch (err) {
         const error = String(err);
+        const editId =
+          Date.now().toString(36) + Math.random().toString(36).substring(2);
         setEditHistory((prev) => [
           ...prev,
           {
+            id: editId,
             suggestion,
             success: false,
             error,
@@ -606,12 +821,27 @@ export function AIEditorProvider({
         setSelectedSource,
         selectedDOMElement,
         isLoading,
+        setIsLoading,
         editHistory,
+        setEditHistory,
         submitEdit,
       }}
     >
       {children}
-      {isEnabled && <EditorOverlay theme={theme} onSelect={handleSelect} />}
+      {isEnabled && (
+        <EditorOverlay
+          theme={theme}
+          onSelect={handleSelect}
+          showStaleWarning={showStaleWarning}
+          staleSession={staleSession}
+          hasActiveSession={hasActiveSession}
+          setShowStaleWarning={setShowStaleWarning}
+          setStaleSession={setStaleSession}
+          setHasActiveSession={setHasActiveSession}
+          restoreSession={restoreSession}
+          handleClearSession={handleClearSession}
+        />
+      )}
     </EditorContext.Provider>
   );
 }
@@ -623,18 +853,36 @@ export function AIEditorProvider({
 function EditorOverlay({
   theme,
   onSelect,
+  showStaleWarning,
+  staleSession,
+  hasActiveSession,
+  setShowStaleWarning,
+  setStaleSession,
+  setHasActiveSession,
+  restoreSession,
+  handleClearSession,
 }: {
   theme: "light" | "dark";
   onSelect: (el: Element, source: SourceLocation) => void;
+  showStaleWarning: boolean;
+  staleSession: PersistedSession | null;
+  hasActiveSession: boolean;
+  setShowStaleWarning: (value: boolean) => void;
+  setStaleSession: (value: PersistedSession | null) => void;
+  setHasActiveSession: (value: boolean) => void;
+  restoreSession: (session: PersistedSession) => void;
+  handleClearSession: () => void;
 }) {
   const {
     selectedSource,
     setSelectedSource,
     submitEdit,
     isLoading,
+    setIsLoading,
     setEnabled,
     selectedDOMElement,
     editHistory,
+    setEditHistory,
   } = useAIEditor();
   const [hoveredSource, setHoveredSource] = useState<SourceLocation | null>(
     null,
@@ -649,7 +897,13 @@ function EditorOverlay({
     error?: string;
   } | null>(null);
   const [code, setCode] = useState("");
+  const [codeLineStart, setCodeLineStart] = useState(1);
+  const [targetStartLine, setTargetStartLine] = useState<number | null>(null);
+  const [targetEndLine, setTargetEndLine] = useState<number | null>(null);
   const [absolutePath, setAbsolutePath] = useState<string | null>(null);
+  const [parsedComponentName, setParsedComponentName] = useState<string | null>(
+    null,
+  );
 
   const isDark = theme === "dark";
 
@@ -661,6 +915,8 @@ function EditorOverlay({
         line: String(selectedSource.lineNumber),
         tagName: selectedSource.elementContext?.tagName || "",
         nthOfType: String(selectedSource.elementContext?.nthOfType || 0),
+        textContent: selectedSource.elementContext?.textContent || "",
+        className: selectedSource.elementContext?.className || "",
       };
 
       // Include debugStack if available for server-side source map resolution
@@ -670,8 +926,25 @@ function EditorOverlay({
 
       fetch(`/api/ai-editor/read?` + new URLSearchParams(params))
         .then((r) => r.json())
-        .then((d) => d.success && setCode(d.content))
-        .catch(() => setCode("// Could not load"));
+        .then((d) => {
+          if (d.success) {
+            setCode(d.content);
+            setCodeLineStart(d.lineStart || 1);
+            setTargetStartLine(d.targetStartLine || null);
+            setTargetEndLine(d.targetEndLine || null);
+
+            // Store component name from parsed code if available
+            if (d.componentName) {
+              setParsedComponentName(d.componentName);
+            }
+          }
+        })
+        .catch(() => {
+          setCode("// Could not load");
+          setCodeLineStart(1);
+          setTargetStartLine(null);
+          setTargetEndLine(null);
+        });
 
       // Fetch absolute path
       fetch(
@@ -683,6 +956,7 @@ function EditorOverlay({
         .catch(() => setAbsolutePath(null));
     } else {
       setAbsolutePath(null);
+      setParsedComponentName(null);
     }
   }, [selectedSource]);
 
@@ -784,12 +1058,269 @@ function EditorOverlay({
     // Don't auto-reload, let user continue editing or manually finish
     if (res.success) {
       setSuggestion(""); // Clear input for next edit
+
+      // Refresh code preview to show the updated code
+      if (selectedSource) {
+        const params: Record<string, string> = {
+          path: selectedSource.filePath,
+          line: String(selectedSource.lineNumber),
+          tagName: selectedSource.elementContext?.tagName || "",
+          nthOfType: String(selectedSource.elementContext?.nthOfType || 0),
+          textContent: selectedSource.elementContext?.textContent || "",
+          className: selectedSource.elementContext?.className || "",
+        };
+
+        if (selectedSource.debugStack) {
+          params.debugStack = selectedSource.debugStack;
+        }
+
+        fetch(`/api/ai-editor/read?` + new URLSearchParams(params))
+          .then((r) => r.json())
+          .then((d) => {
+            if (d.success) {
+              setCode(d.content);
+              setCodeLineStart(d.lineStart || 1);
+              setTargetStartLine(d.targetStartLine || null);
+              setTargetEndLine(d.targetEndLine || null);
+              if (d.componentName) {
+                setParsedComponentName(d.componentName);
+              }
+            }
+          })
+          .catch(console.error);
+      }
+
       // Reset result after a delay
       setTimeout(() => setResult(null), 3000);
     }
   };
 
+  const handleUndo = async () => {
+    if (editHistory.length === 0 || !selectedSource) return;
+
+    // Find the last successful edit with a snapshot
+    const lastSuccessfulEdit = [...editHistory]
+      .reverse()
+      .find((edit) => edit.success && edit.fileSnapshot);
+
+    if (!lastSuccessfulEdit) {
+      console.warn("No successful edit with snapshot found to undo");
+      return;
+    }
+
+    setIsLoading(true);
+    try {
+      // Call undo endpoint to restore file
+      const response = await fetch("/api/ai-editor/undo", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          filePath: selectedSource.filePath,
+          content: lastSuccessfulEdit.fileSnapshot,
+        }),
+      });
+
+      const result = await response.json();
+
+      if (!result.success) {
+        throw new Error(result.error || "Undo failed");
+      }
+
+      // Remove the last successful edit from history
+      setEditHistory((prev) => {
+        const lastIndex = prev.lastIndexOf(lastSuccessfulEdit);
+        return prev.filter((_, idx) => idx !== lastIndex);
+      });
+
+      // Refresh code preview
+      const params: Record<string, string> = {
+        path: selectedSource.filePath,
+        line: String(selectedSource.lineNumber),
+        tagName: selectedSource.elementContext?.tagName || "",
+        nthOfType: String(selectedSource.elementContext?.nthOfType || 0),
+        textContent: selectedSource.elementContext?.textContent || "",
+        className: selectedSource.elementContext?.className || "",
+      };
+
+      if (selectedSource.debugStack) {
+        params.debugStack = selectedSource.debugStack;
+      }
+
+      fetch(`/api/ai-editor/read?` + new URLSearchParams(params))
+        .then((r) => r.json())
+        .then((d) => {
+          if (d.success) {
+            setCode(d.content);
+            setCodeLineStart(d.lineStart || 1);
+            setTargetStartLine(d.targetStartLine || null);
+            setTargetEndLine(d.targetEndLine || null);
+            if (d.componentName) {
+              setParsedComponentName(d.componentName);
+            }
+          }
+        })
+        .catch(console.error);
+
+      setResult({ success: true, error: undefined });
+      setTimeout(() => setResult(null), 3000);
+    } catch (error) {
+      console.error("Undo error:", error);
+      setResult({ success: false, error: String(error) });
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleRetry = async (editIndex: number) => {
+    const editToRetry = editHistory[editIndex];
+    if (!editToRetry) return;
+
+    // Re-submit the same suggestion
+    const res = await submitEdit(editToRetry.suggestion);
+
+    // Refresh code preview if successful
+    if (res.success && selectedSource) {
+      const params: Record<string, string> = {
+        path: selectedSource.filePath,
+        line: String(selectedSource.lineNumber),
+        tagName: selectedSource.elementContext?.tagName || "",
+        nthOfType: String(selectedSource.elementContext?.nthOfType || 0),
+        textContent: selectedSource.elementContext?.textContent || "",
+        className: selectedSource.elementContext?.className || "",
+      };
+
+      if (selectedSource.debugStack) {
+        params.debugStack = selectedSource.debugStack;
+      }
+
+      fetch(`/api/ai-editor/read?` + new URLSearchParams(params))
+        .then((r) => r.json())
+        .then((d) => {
+          if (d.success) {
+            setCode(d.content);
+            setCodeLineStart(d.lineStart || 1);
+            setTargetStartLine(d.targetStartLine || null);
+            setTargetEndLine(d.targetEndLine || null);
+            if (d.componentName) {
+              setParsedComponentName(d.componentName);
+            }
+          }
+        })
+        .catch(console.error);
+    }
+  };
+
+  const handleUndoAndRetry = async () => {
+    if (editHistory.length === 0 || !selectedSource) return;
+
+    // Find the last successful edit with a snapshot
+    const lastSuccessfulEdit = [...editHistory]
+      .reverse()
+      .find((edit) => edit.success && edit.fileSnapshot);
+
+    if (!lastSuccessfulEdit) {
+      console.warn("No successful edit with snapshot found to undo and retry");
+      return;
+    }
+
+    setIsLoading(true);
+    try {
+      // Step 1: Undo the last edit
+      const undoResponse = await fetch("/api/ai-editor/undo", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          filePath: selectedSource.filePath,
+          content: lastSuccessfulEdit.fileSnapshot,
+        }),
+      });
+
+      const undoResult = await undoResponse.json();
+
+      if (!undoResult.success) {
+        throw new Error(undoResult.error || "Undo failed");
+      }
+
+      // Remove the last successful edit from history
+      setEditHistory((prev) => {
+        const lastIndex = prev.lastIndexOf(lastSuccessfulEdit);
+        return prev.filter((_, idx) => idx !== lastIndex);
+      });
+
+      // Refresh code preview
+      const params: Record<string, string> = {
+        path: selectedSource.filePath,
+        line: String(selectedSource.lineNumber),
+        tagName: selectedSource.elementContext?.tagName || "",
+        nthOfType: String(selectedSource.elementContext?.nthOfType || 0),
+        textContent: selectedSource.elementContext?.textContent || "",
+        className: selectedSource.elementContext?.className || "",
+      };
+
+      if (selectedSource.debugStack) {
+        params.debugStack = selectedSource.debugStack;
+      }
+
+      await fetch(`/api/ai-editor/read?` + new URLSearchParams(params))
+        .then((r) => r.json())
+        .then((d) => {
+          if (d.success) {
+            setCode(d.content);
+            setCodeLineStart(d.lineStart || 1);
+            setTargetStartLine(d.targetStartLine || null);
+            setTargetEndLine(d.targetEndLine || null);
+            if (d.componentName) {
+              setParsedComponentName(d.componentName);
+            }
+          }
+        })
+        .catch(console.error);
+
+      // Step 2: Retry the same suggestion
+      setIsLoading(true); // Keep loading state
+      const retryResult = await submitEdit(lastSuccessfulEdit.suggestion);
+
+      // Refresh code preview after retry
+      if (retryResult.success && selectedSource) {
+        await fetch(`/api/ai-editor/read?` + new URLSearchParams(params))
+          .then((r) => r.json())
+          .then((d) => {
+            if (d.success) {
+              setCode(d.content);
+              setCodeLineStart(d.lineStart || 1);
+              setTargetStartLine(d.targetStartLine || null);
+              setTargetEndLine(d.targetEndLine || null);
+              if (d.componentName) {
+                setParsedComponentName(d.componentName);
+              }
+            }
+          })
+          .catch(console.error);
+      }
+
+      if (retryResult.success) {
+        setResult({ success: true, error: undefined });
+      } else {
+        setResult({ success: false, error: retryResult.error });
+      }
+
+      setTimeout(() => setResult(null), 3000);
+    } catch (error) {
+      console.error("Undo and retry error:", error);
+      setResult({ success: false, error: String(error) });
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
   const handleDone = () => {
+    // Clear session before reload
+    if (ENABLE_SESSION_PERSISTENCE && selectedSource) {
+      AIEditorStorage.deleteSession(
+        selectedSource.filePath,
+        selectedSource.componentName
+      );
+    }
     // Close modal and reload page to see all changes
     window.location.reload();
   };
@@ -858,12 +1389,7 @@ function EditorOverlay({
               fontSize: 14,
             }}
           >
-            {hoveredSource.componentName}
-            {hoveredSource.elementContext && (
-              <span style={{ fontWeight: 400, color: c.muted }}>
-                {" > "}&lt;{hoveredSource.elementContext.tagName}&gt;
-              </span>
-            )}
+            &lt;{hoveredSource.componentName} /&gt;
           </div>
           <div style={{ color: c.muted, fontSize: 11 }}>
             {hoveredSource.filePath}:{hoveredSource.lineNumber}
@@ -880,6 +1406,114 @@ function EditorOverlay({
               "{hoveredSource.elementContext.textContent}"
             </div>
           )}
+        </div>
+      )}
+
+      {/* Stale File Warning Modal */}
+      {ENABLE_SESSION_PERSISTENCE && showStaleWarning && staleSession && (
+        <div
+          style={{
+            position: "fixed",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            background: "rgba(0,0,0,0.7)",
+            zIndex: 100001,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <div
+            style={{
+              background: c.bg,
+              color: c.text,
+              borderRadius: 16,
+              padding: 32,
+              maxWidth: 500,
+              border: `1px solid ${c.border}`,
+              boxShadow: `0 24px 80px rgba(0,0,0,0.8)`,
+            }}
+          >
+            <div style={{ fontSize: 24, marginBottom: 16 }}>
+              ⚠️ File Modified Externally
+            </div>
+            <p style={{ marginBottom: 12, color: c.muted }}>
+              The file has been modified since your last edit session.
+            </p>
+            <div
+              style={{
+                background: c.bgAlt,
+                padding: 12,
+                borderRadius: 8,
+                marginBottom: 20,
+                fontFamily: "monospace",
+                fontSize: 12,
+              }}
+            >
+              <div>
+                <strong>Component:</strong>{" "}
+                {staleSession.sourceLocation.componentName}
+              </div>
+              <div>
+                <strong>File:</strong> {staleSession.sourceLocation.filePath}
+              </div>
+              <div>
+                <strong>Last edit:</strong>{" "}
+                {new Date(staleSession.lastModified).toLocaleString()}
+              </div>
+              <div>
+                <strong>Edits:</strong> {staleSession.editHistory.length}
+              </div>
+            </div>
+            <p style={{ marginBottom: 20, fontSize: 14 }}>
+              Continuing may cause conflicts. You can discard this session or
+              continue anyway.
+            </p>
+            <div style={{ display: "flex", gap: 12 }}>
+              <button
+                onClick={() => {
+                  AIEditorStorage.deleteSession(
+                    staleSession.sourceLocation.filePath,
+                    staleSession.sourceLocation.componentName
+                  );
+                  setShowStaleWarning(false);
+                  setStaleSession(null);
+                  setHasActiveSession(false);
+                }}
+                style={{
+                  flex: 1,
+                  padding: "12px 20px",
+                  borderRadius: 10,
+                  border: `1px solid ${c.border}`,
+                  background: "transparent",
+                  color: c.text,
+                  cursor: "pointer",
+                }}
+              >
+                Discard Session
+              </button>
+              <button
+                onClick={() => {
+                  restoreSession(staleSession);
+                  setShowStaleWarning(false);
+                }}
+                style={{
+                  flex: 1,
+                  padding: "12px 20px",
+                  borderRadius: 10,
+                  border: "none",
+                  background: "#f59e0b",
+                  color: "#fff",
+                  fontWeight: 600,
+                  cursor: "pointer",
+                }}
+              >
+                Continue Anyway
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -922,13 +1556,7 @@ function EditorOverlay({
                 Editing
               </div>
               <div style={{ fontSize: 20, fontWeight: 700, color: c.accent }}>
-                {selectedSource.componentName}
-                {elCtx && (
-                  <span style={{ color: c.muted, fontWeight: 400 }}>
-                    {" "}
-                    &gt; &lt;{elCtx.tagName}&gt;
-                  </span>
-                )}
+                &lt;{parsedComponentName || selectedSource.componentName} /&gt;
               </div>
               <div
                 style={{
@@ -1010,22 +1638,66 @@ function EditorOverlay({
               >
                 Source Preview
               </div>
-              <pre
+              <div
                 style={{
                   background: c.bgAlt,
-                  padding: 14,
                   borderRadius: 10,
                   fontSize: 12,
                   fontFamily: "ui-monospace, monospace",
                   overflow: "auto",
                   maxHeight: 180,
-                  margin: 0,
                   border: `1px solid ${c.border}`,
-                  lineHeight: 1.5,
                 }}
               >
-                {code}
-              </pre>
+                {code.split("\n").map((line, idx) => {
+                  const lineNum = codeLineStart + idx;
+                  const isHighlighted =
+                    targetStartLine !== null &&
+                    targetEndLine !== null &&
+                    lineNum >= targetStartLine &&
+                    lineNum <= targetEndLine;
+
+                  return (
+                    <div
+                      key={idx}
+                      style={{
+                        display: "flex",
+                        background: isHighlighted
+                          ? isDark
+                            ? "rgba(102, 126, 234, 0.15)"
+                            : "rgba(102, 126, 234, 0.1)"
+                          : "transparent",
+                        lineHeight: 1.5,
+                      }}
+                    >
+                      <span
+                        style={{
+                          display: "inline-block",
+                          width: 40,
+                          flexShrink: 0,
+                          padding: "2px 14px 2px 14px",
+                          color: c.muted,
+                          textAlign: "right",
+                          userSelect: "none",
+                          borderRight: `1px solid ${c.border}`,
+                        }}
+                      >
+                        {lineNum}
+                      </span>
+                      <span
+                        style={{
+                          padding: "2px 14px",
+                          color: c.text,
+                          flex: 1,
+                          whiteSpace: "pre",
+                        }}
+                      >
+                        {line}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
 
@@ -1051,65 +1723,164 @@ function EditorOverlay({
                   overflow: "auto",
                 }}
               >
-                {editHistory.map((item, idx) => (
-                  <div
-                    key={idx}
-                    style={{
-                      padding: "10px 14px",
-                      borderBottom:
-                        idx < editHistory.length - 1
-                          ? `1px solid ${c.border}`
-                          : "none",
-                    }}
-                  >
+                {editHistory.map((item, idx) => {
+                  const isLastEdit = idx === editHistory.length - 1;
+                  const hasSnapshot = item.success && item.fileSnapshot;
+
+                  return (
                     <div
+                      key={idx}
                       style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 8,
-                        marginBottom: 4,
+                        padding: "10px 14px",
+                        borderBottom:
+                          idx < editHistory.length - 1
+                            ? `1px solid ${c.border}`
+                            : "none",
                       }}
                     >
-                      <span
-                        style={{
-                          color: item.success ? c.success : c.error,
-                          fontSize: 16,
-                        }}
-                      >
-                        {item.success ? "✓" : "✗"}
-                      </span>
-                      <span
-                        style={{
-                          fontSize: 11,
-                          color: c.muted,
-                        }}
-                      >
-                        Edit {idx + 1}
-                      </span>
-                    </div>
-                    <div
-                      style={{
-                        fontSize: 13,
-                        color: c.text,
-                        marginLeft: 24,
-                      }}
-                    >
-                      {item.suggestion}
-                    </div>
-                    {item.error && (
                       <div
                         style={{
-                          fontSize: 11,
-                          color: c.error,
-                          marginLeft: 24,
-                          marginTop: 4,
+                          display: "flex",
+                          alignItems: "flex-start",
+                          gap: 8,
                         }}
                       >
-                        {item.error}
+                        <div style={{ flex: 1 }}>
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 8,
+                              marginBottom: 4,
+                            }}
+                          >
+                            <span
+                              style={{
+                                color: item.success ? c.success : c.error,
+                                fontSize: 16,
+                              }}
+                            >
+                              {item.success ? "✓" : "✗"}
+                            </span>
+                            <span
+                              style={{
+                                fontSize: 11,
+                                color: c.muted,
+                              }}
+                            >
+                              Edit {idx + 1}
+                            </span>
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 13,
+                              color: c.text,
+                              marginLeft: 24,
+                            }}
+                          >
+                            {item.suggestion}
+                          </div>
+                          {item.error && (
+                            <div
+                              style={{
+                                fontSize: 11,
+                                color: c.error,
+                                marginLeft: 24,
+                                marginTop: 4,
+                              }}
+                            >
+                              {item.error}
+                            </div>
+                          )}
+                        </div>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          {isLastEdit && hasSnapshot && (
+                            <>
+                              <button
+                                onClick={handleUndo}
+                                disabled={isLoading}
+                                style={{
+                                  padding: "4px 10px",
+                                  fontSize: 11,
+                                  borderRadius: 6,
+                                  border: "none",
+                                  background: isLoading ? c.muted : "#f59e0b",
+                                  color: "#fff",
+                                  fontWeight: 600,
+                                  cursor: isLoading ? "wait" : "pointer",
+                                  whiteSpace: "nowrap",
+                                }}
+                                title="Undo this edit"
+                                onMouseEnter={(e) => {
+                                  if (!isLoading)
+                                    e.currentTarget.style.background = "#d97706";
+                                }}
+                                onMouseLeave={(e) => {
+                                  if (!isLoading)
+                                    e.currentTarget.style.background = "#f59e0b";
+                                }}
+                              >
+                                ↶ Undo
+                              </button>
+                              <button
+                                onClick={handleUndoAndRetry}
+                                disabled={isLoading}
+                                style={{
+                                  padding: "4px 10px",
+                                  fontSize: 11,
+                                  borderRadius: 6,
+                                  border: "none",
+                                  background: isLoading ? c.muted : "#8b5cf6",
+                                  color: "#fff",
+                                  fontWeight: 600,
+                                  cursor: isLoading ? "wait" : "pointer",
+                                  whiteSpace: "nowrap",
+                                }}
+                                title="Undo and retry with AI"
+                                onMouseEnter={(e) => {
+                                  if (!isLoading)
+                                    e.currentTarget.style.background = "#7c3aed";
+                                }}
+                                onMouseLeave={(e) => {
+                                  if (!isLoading)
+                                    e.currentTarget.style.background = "#8b5cf6";
+                                }}
+                              >
+                                ↶↻ Undo & Retry
+                              </button>
+                            </>
+                          )}
+                          <button
+                            onClick={() => handleRetry(idx)}
+                            disabled={isLoading}
+                            style={{
+                              padding: "4px 10px",
+                              fontSize: 11,
+                              borderRadius: 6,
+                              border: "none",
+                              background: isLoading ? c.muted : c.accent,
+                              color: "#fff",
+                              fontWeight: 600,
+                              cursor: isLoading ? "wait" : "pointer",
+                              whiteSpace: "nowrap",
+                            }}
+                            title="Retry this edit"
+                            onMouseEnter={(e) => {
+                              if (!isLoading)
+                                e.currentTarget.style.background = "#6366f1";
+                            }}
+                            onMouseLeave={(e) => {
+                              if (!isLoading)
+                                e.currentTarget.style.background = c.accent;
+                            }}
+                          >
+                            ↻ Retry
+                          </button>
+                        </div>
                       </div>
-                    )}
-                  </div>
-                ))}
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -1184,6 +1955,27 @@ function EditorOverlay({
             >
               Cancel
             </button>
+
+            {/* Clear Session Button */}
+            {ENABLE_SESSION_PERSISTENCE && (
+              <button
+                onClick={handleClearSession}
+                style={{
+                  flex: "0 0 auto",
+                  padding: "12px 20px",
+                  borderRadius: 10,
+                  border: `1px solid ${c.error}`,
+                  background: "transparent",
+                  color: c.error,
+                  cursor: "pointer",
+                  fontSize: 12,
+                }}
+                title="Clear this session and start fresh"
+              >
+                Clear Session
+              </button>
+            )}
+
             {editHistory.length > 0 && (
               <button
                 onClick={handleDone}
@@ -1253,6 +2045,27 @@ function EditorOverlay({
           />
           AI Editor
           <span style={{ color: c.muted, fontSize: 11 }}>⌘⇧E</span>
+
+          {ENABLE_SESSION_PERSISTENCE && hasActiveSession && (
+            <>
+              <span style={{ color: c.muted }}>|</span>
+              <span style={{ color: "#f59e0b", fontSize: 11 }}>📝 Session</span>
+              <button
+                onClick={handleClearSession}
+                style={{
+                  background: "none",
+                  border: "none",
+                  color: c.muted,
+                  cursor: "pointer",
+                  fontSize: 11,
+                }}
+                title="Clear active session"
+              >
+                🗑️
+              </button>
+            </>
+          )}
+
           <button
             onClick={() => setEnabled(false)}
             style={{
