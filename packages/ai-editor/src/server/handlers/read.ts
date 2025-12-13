@@ -115,27 +115,6 @@ export async function handleRead(req: NextRequest): Promise<NextResponse> {
     });
   }
 
-  // Log what we found for debugging
-  console.log(`[/read] Found element:`);
-  console.log(
-    `  Component: ${componentName} (lines ${target.componentStart}-${target.componentEnd})`,
-  );
-  console.log(`  Target element: lines ${target.startLine}-${target.endLine}`);
-  console.log(
-    `  Element context: tagName=${elementContext?.tagName}, nthOfType=${elementContext?.nthOfType}`,
-  );
-
-  // Show a preview of what we found
-  const foundLines = content
-    .split("\n")
-    .slice(
-      target.startLine - 1,
-      Math.min(target.startLine + 2, target.endLine),
-    );
-  console.log(`  Preview: ${foundLines[0]?.trim()}`);
-  console.log(
-    `  textContent="${elementContext?.textContent}", className="${elementContext?.className}"`,
-  );
 
   // Return full component without markers (client will highlight visually)
   const lines = content.split("\n");
@@ -158,14 +137,8 @@ export async function handleRead(req: NextRequest): Promise<NextResponse> {
       // If we have parent component name from Fiber tree (_debugOwner.owner.name),
       // use parseDebugStack to resolve the parent's position from its debugLocation
       if (resolvedParentComponentName && parentDebugStack) {
-        console.log(
-          `[/read] Resolving parent "${resolvedParentComponentName}" from debugStack`,
-        );
         const compiledPos = parseDebugStack(parentDebugStack);
         if (compiledPos) {
-          console.log(
-            `[/read] Parsed position: ${compiledPos.filePath}:${compiledPos.line}:${compiledPos.column}`,
-          );
           const originalPos = await resolveOriginalPosition(
             compiledPos,
             projectRoot,
@@ -173,9 +146,6 @@ export async function handleRead(req: NextRequest): Promise<NextResponse> {
           if (originalPos) {
             resolvedParentPath = originalPos.source;
             resolvedParentLine = originalPos.line;
-            console.log(
-              `[/read] Resolved to: ${resolvedParentComponentName} in ${resolvedParentPath}:${resolvedParentLine}`,
-            );
           }
         }
       }
@@ -202,9 +172,6 @@ export async function handleRead(req: NextRequest): Promise<NextResponse> {
               // Key is numeric (e.g., "0", "1", "2" from array.map((item, index) => ...))
               // Convert to 1-indexed nthOfType
               nthOfType = keyAsNumber + 1;
-              console.log(
-                `[/read] Using childKey="${childKey}" as nthOfType=${nthOfType}`,
-              );
             }
           }
 
@@ -233,15 +200,10 @@ export async function handleRead(req: NextRequest): Promise<NextResponse> {
               usageLineEnd: parentTarget.endLine,
               componentName: resolvedParentComponentName,
             };
-
-            console.log(
-              `[/read] Found parent instance: ${resolvedParentComponentName} in ${resolvedParentPath}`,
-            );
           }
         }
       }
     } catch (error) {
-      console.log(`[/read] Could not resolve parent instance:`, error);
       // Non-fatal, continue without parent instance
     }
   }

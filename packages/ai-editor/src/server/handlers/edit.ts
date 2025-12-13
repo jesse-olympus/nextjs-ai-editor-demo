@@ -80,8 +80,6 @@ export async function handleEdit(req: NextRequest): Promise<NextResponse> {
 
     const fileContent = await fs.readFile(absolutePath, "utf-8");
 
-    console.log(`[/edit] componentName="${componentName}", filePath="${filePath}"`);
-
     // Parse the file with Babel
     const ast = parseFile(fileContent);
     if (!ast) {
@@ -105,23 +103,8 @@ export async function handleEdit(req: NextRequest): Promise<NextResponse> {
       );
     }
 
-    console.log(
-      `📍 Found element <${elementContext?.tagName || "component"}> at lines ${
-        target.startLine
-      }-${target.endLine} (component: ${target.componentStart}-${target.componentEnd})`,
-    );
-    console.log(
-      `   Element context: tagName=${elementContext?.tagName}, nthOfType=${elementContext?.nthOfType}, textContent="${elementContext?.textContent}"`,
-    );
-
     // Extract the code to modify
     const lines = fileContent.split("\n");
-
-    // Log the actual found element code for debugging
-    const foundElementCode = lines
-      .slice(target.startLine - 1, Math.min(target.startLine + 2, target.endLine))
-      .join("\n");
-    console.log(`   Found element preview:\n${foundElementCode}`);
     const targetCode = lines
       .slice(target.startLine - 1, target.endLine)
       .join("\n");
@@ -131,7 +114,6 @@ export async function handleEdit(req: NextRequest): Promise<NextResponse> {
     // Extract the full component code with line markers for the clicked element
     // Handle invalid component bounds
     if (target.componentStart <= 0 || target.componentEnd === Infinity) {
-      console.error("❌ Invalid component bounds detected");
       return NextResponse.json({
         success: false,
         error: `Could not determine component bounds. Component: ${target.componentStart}-${target.componentEnd}`,
@@ -189,11 +171,9 @@ export async function handleEdit(req: NextRequest): Promise<NextResponse> {
     }
 
     // Check if AI decided to edit parent instance instead
-    console.log("Raw AI response length:", newCode.length);
     const parentInstanceMatch = newCode.match(/\/\/ EDIT_PARENT_INSTANCE\s*\n([\s\S]+)/);
 
     if (parentInstanceMatch && parentInstance) {
-      console.log("Found // EDIT_PARENT_INSTANCE marker, editing parent file instead");
       const parentCode = parentInstanceMatch[1].trim();
 
       // Resolve parent file path
@@ -220,7 +200,6 @@ export async function handleEdit(req: NextRequest): Promise<NextResponse> {
 
       await fs.writeFile(parentAbsolutePath, newParentLines.join("\n"), "utf-8");
 
-      console.log(`✅ Updated parent file ${parentNormalizedPath}`);
       return NextResponse.json({
         success: true,
         fileSnapshot: parentFileContent,
@@ -234,7 +213,6 @@ export async function handleEdit(req: NextRequest): Promise<NextResponse> {
     }
 
     // Check if AI returned full component or just target element
-    console.log("Looking for // FULL_COMPONENT marker...");
     const fullComponentMatch = newCode.match(/\/\/ FULL_COMPONENT\s*\n([\s\S]+)/);
     let codeToApply = newCode;
     let startLineToReplace = target.startLine;
@@ -245,38 +223,22 @@ export async function handleEdit(req: NextRequest): Promise<NextResponse> {
                                        /^(export\s+)?const\s+\w+\s*=/.test(newCode.trim());
 
     if (fullComponentMatch) {
-      console.log("Found // FULL_COMPONENT marker, extracting full component code");
       // Extract just the full component code after the marker
       codeToApply = fullComponentMatch[1].trim();
       startLineToReplace = target.componentStart;
       endLineToReplace = target.componentEnd;
-      console.log(
-        `🔄 AI returned full component modification (lines ${startLineToReplace}-${endLineToReplace})`,
-      );
     } else if (isFullComponentDeclaration && target.startLine !== target.componentStart) {
       // AI returned full component but forgot the marker!
-      console.log("⚠️  AI returned full component without marker - auto-detecting and fixing");
       codeToApply = newCode;
       startLineToReplace = target.componentStart;
       endLineToReplace = target.componentEnd;
-      console.log(
-        `🔄 AI returned full component modification (lines ${startLineToReplace}-${endLineToReplace})`,
-      );
-    } else {
-      console.log("No marker found, treating as target element modification");
-      console.log(
-        `🔄 AI returned target element modification (lines ${startLineToReplace}-${endLineToReplace})`,
-      );
     }
-
-    console.log("Code to apply (first 200 chars):", codeToApply.substring(0, 200));
 
     // Validate the generated code parses correctly
     if (!validateGeneratedCode(codeToApply, targetCode, fileContent)) {
-      console.error("❌ Generated code failed validation");
       return NextResponse.json({
         success: false,
-        error: "Generated code is invalid - check server logs for details",
+        error: "Generated code is invalid",
       });
     }
 
@@ -290,7 +252,6 @@ export async function handleEdit(req: NextRequest): Promise<NextResponse> {
 
     await fs.writeFile(absolutePath, newLines.join("\n"), "utf-8");
 
-    console.log(`✅ Updated ${normalizedPath}`);
     return NextResponse.json({
       success: true,
       fileSnapshot: fileContent, // Original file content for undo
@@ -302,7 +263,6 @@ export async function handleEdit(req: NextRequest): Promise<NextResponse> {
       editedFile: filePath, // Indicate which file was edited
     });
   } catch (error) {
-    console.error("AI Editor error:", error);
     return NextResponse.json(
       { success: false, error: String(error) },
       { status: 500 },
@@ -452,7 +412,6 @@ Then output the appropriate code with the correct marker.` :
 
     return code || null;
   } catch (e) {
-    console.error("AI generation error:", e);
     return null;
   }
 }

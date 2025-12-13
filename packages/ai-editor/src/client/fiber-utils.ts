@@ -111,10 +111,6 @@ function countNthOfType(element: Element, tagName: string): number {
     count++;
   }
 
-  console.log(
-    `[countNthOfType] tagName=${tagName}, found ${sameTagElements.length} elements (including boundary), this is #${count}`,
-  );
-
   return count;
 }
 
@@ -362,61 +358,33 @@ export function findParentComponentFromFiber(
 } | null {
   if (!childFiber) return null;
 
-  console.log(`[AI Editor] Looking for parent of ${childComponentName}`);
-  console.log(`[AI Editor] Has _debugOwner:`, !!childFiber._debugOwner);
-
   // Find the child component's fiber to extract its key
   let childComponentFiber: FiberNode | null = null;
-
-  console.log(
-    `[AI Editor] Looking for component fiber for: ${childComponentName}`,
-  );
-  console.log(`[AI Editor] Starting fiber:`, childFiber);
 
   // Check if _debugOwner points to the component fiber
   if (childFiber._debugOwner && typeof childFiber._debugOwner === "object") {
     const debugOwner = childFiber._debugOwner as any;
-    console.log(`[AI Editor] _debugOwner:`, debugOwner);
-    console.log(`[AI Editor] _debugOwner.type:`, debugOwner.type);
-    console.log(`[AI Editor] _debugOwner.key:`, debugOwner.key);
     // If it's a FiberNode (has type property), that's the component fiber
     if (debugOwner.type && typeof debugOwner.type === "function") {
       const ownerComponentName = getComponentName(debugOwner);
-      console.log(
-        `[AI Editor] _debugOwner component name: ${ownerComponentName}`,
-      );
       if (ownerComponentName === childComponentName) {
         childComponentFiber = debugOwner;
-        console.log(`[AI Editor] Found component fiber via _debugOwner`);
       }
     }
   }
 
   // Otherwise walk up via .return to find component fiber
   if (!childComponentFiber) {
-    console.log(`[AI Editor] Walking up via .return to find component fiber`);
     let current: FiberNode | null = childFiber;
     let iterations = 0;
     while (current && iterations < 20) {
       iterations++;
       const componentName = getComponentName(current);
-      const hasKey = !!current.key;
       const index = (current as any).index;
-      console.log(
-        `[AI Editor] Checking fiber: tag=${
-          current.tag
-        }, componentName=${componentName}, key=${
-          current.key
-        }, index=${index}, isUserComponent=${isUserComponent(current)}`,
-      );
 
       if (isUserComponent(current)) {
-        console.log(
-          `[AI Editor] Found user component: ${componentName}, key=${current.key}, index=${index}`,
-        );
         if (componentName === childComponentName) {
           childComponentFiber = current;
-          console.log(`[AI Editor] Found component fiber via .return walk`);
           break;
         }
       }
@@ -434,15 +402,8 @@ export function findParentComponentFromFiber(
           const isRootElement =
             !parentDebugOwner || parentDebugOwner.name !== childComponentName;
 
-          console.log(
-            `[AI Editor] Found fiber with _debugOwner.name=${childComponentName}, isRootElement=${isRootElement}, key=${current.key}, index=${index}`,
-          );
-
           if (isRootElement) {
             // This is the root element of the component - use this fiber's index
-            console.log(
-              `[AI Editor] Found Server Component root element with index=${index}`,
-            );
             childComponentFiber = current;
             break;
           }
@@ -465,13 +426,6 @@ export function findParentComponentFromFiber(
     childKey = String((childComponentFiber as any).index);
   }
 
-  console.log(`[AI Editor] Child component fiber:`, childComponentFiber);
-  console.log(`[AI Editor] Child component key:`, childKey);
-  console.log(
-    `[AI Editor] Child component index:`,
-    (childComponentFiber as any)?.index,
-  );
-
   // Two patterns to handle:
   // 1. Server Component element: fiber._debugOwner = { name: "ChildComponent", owner: { name: "ParentComponent", ... } }
   // 2. Client Component element: fiber._debugOwner = ComponentFiberNode, ComponentFiberNode._debugOwner = { name: "ParentComponent", ... }
@@ -479,25 +433,13 @@ export function findParentComponentFromFiber(
   if (childFiber._debugOwner && typeof childFiber._debugOwner === "object") {
     const debugOwner = childFiber._debugOwner as any;
 
-    console.log(`[AI Editor] _debugOwner.name:`, debugOwner.name);
-    console.log(`[AI Editor] _debugOwner.type:`, debugOwner.type);
-    console.log(`[AI Editor] _debugOwner.owner:`, debugOwner.owner);
-
     // Pattern 1: Server Component - has owner.name
     if (debugOwner.owner && debugOwner.owner.name) {
       const parentName = debugOwner.owner.name;
       const parentDebugLocation = debugOwner.owner.debugLocation;
 
-      console.log(
-        `[AI Editor] Found parent via _debugOwner.owner (Server Component): ${parentName}`,
-      );
-
       if (parentDebugLocation) {
         const stack = String(parentDebugLocation.stack || parentDebugLocation);
-        console.log(
-          `[AI Editor] Parent debug location stack:`,
-          stack.split("\n").slice(0, 3),
-        );
 
         return {
           filePath: "", // Will be resolved on server
@@ -514,27 +456,15 @@ export function findParentComponentFromFiber(
     if (debugOwner.type && typeof debugOwner.type === "function") {
       // This is a FiberNode (Client Component), check its _debugOwner
       const componentFiberOwner = debugOwner._debugOwner;
-      console.log(
-        `[AI Editor] Checking component fiber's _debugOwner:`,
-        componentFiberOwner,
-      );
 
       if (componentFiberOwner && typeof componentFiberOwner === "object") {
         const parentName = componentFiberOwner.name;
         const parentDebugLocation = componentFiberOwner.debugLocation;
 
         if (parentName && typeof parentName === "string") {
-          console.log(
-            `[AI Editor] Found parent via _debugOwner._debugOwner (Client Component): ${parentName}`,
-          );
-
           if (parentDebugLocation) {
             const stack = String(
               parentDebugLocation.stack || parentDebugLocation,
-            );
-            console.log(
-              `[AI Editor] Parent debug location stack:`,
-              stack.split("\n").slice(0, 3),
             );
 
             return {
@@ -560,21 +490,11 @@ export function findParentComponentFromFiber(
     iterations++;
     visited.add(current);
 
-    console.log(
-      `[AI Editor] Iteration ${iterations}: isUserComponent=${isUserComponent(
-        current,
-      )}`,
-    );
-
     if (isUserComponent(current)) {
       const componentName = getComponentName(current);
-      console.log(
-        `[AI Editor] Iteration ${iterations}: Found user component "${componentName}"`,
-      );
 
       // Skip if it's the same component as the child
       if (componentName === childComponentName) {
-        console.log(`[AI Editor] Skipping same component: ${componentName}`);
         current = current._debugOwner || null;
         continue;
       }
@@ -601,7 +521,6 @@ export function findParentComponentFromFiber(
         ].some((pattern) => componentName.includes(pattern));
 
       if (shouldSkipComponent) {
-        console.log(`[AI Editor] Skipping Next.js internal: ${componentName}`);
         current = current._debugOwner || null;
         continue;
       }
@@ -620,10 +539,6 @@ export function findParentComponentFromFiber(
             ? String(current._debugStack.stack || current._debugStack)
             : undefined;
 
-          console.log(
-            `[AI Editor] Found parent component via _debugOwner: ${componentName} in ${filePath}`,
-          );
-
           return {
             filePath,
             lineNumber: sourceData.lineNumber || 1,
@@ -638,15 +553,8 @@ export function findParentComponentFromFiber(
 
     // Continue traversing using _debugOwner
     const nextOwner = current._debugOwner;
-    console.log(`[AI Editor] Moving to next: _debugOwner=${!!nextOwner}`);
     current = nextOwner || null;
   }
-
-  console.log(
-    `[AI Editor] Loop ended after ${iterations} iterations. Reason: current=${!!current}, visited=${
-      visited.size
-    }`,
-  );
 
   // If no parent found with source info, use child's debugStack to find parent on server
   // For Server Components, the child's debugStack contains the component call stack
@@ -656,10 +564,6 @@ export function findParentComponentFromFiber(
 
   if (childDebugStack) {
     // Use the child's debugStack to resolve the real parent on the server
-    console.log(
-      `[AI Editor] Will resolve parent from child's debugStack on server`,
-    );
-
     return {
       filePath: "", // Will be resolved on server from debugStack
       lineNumber: 0,
