@@ -66,3 +66,18 @@ export interface PersistedSession {
     modalWasOpen: boolean;
   };
 }
+
+export interface SuggestionsRequest {
+  componentName: string;
+  elementTag?: string;
+  className?: string;
+  textContent?: string;
+  lastSuggestion?: string;
+  editHistory?: string; // JSON stringified array
+}
+
+export interface SuggestionsResponse {
+  success: boolean;
+  suggestions: string[];
+  error?: string;
+}

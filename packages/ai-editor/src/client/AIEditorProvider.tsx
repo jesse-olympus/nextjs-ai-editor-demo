@@ -209,6 +209,16 @@ interface EditorContextType {
   submitEdit: (
     suggestion: string,
   ) => Promise<{ success: boolean; error?: string }>;
+  suggestions: string[];
+  suggestionsLoading: boolean;
+  lastAppliedSuggestion?: string;
+  setLastAppliedSuggestion: (value: string | undefined) => void;
+  fetchSuggestions: (
+    source: SourceLocation,
+    history: EditHistoryItem[],
+    lastEdit?: string,
+    excludedSuggestions?: string[]
+  ) => Promise<void>;
 }
 
 // =============================================================================
@@ -256,6 +266,20 @@ export function AIEditorProvider({
     usageLineEnd: number;
     componentName: string;
   } | null>(null);
+
+  // Suggestion chips state
+  const [suggestions, setSuggestions] = useState<string[]>([]);
+  const [suggestionsLoading, setSuggestionsLoading] = useState(false);
+  const [lastAppliedSuggestion, setLastAppliedSuggestion] = useState<string | undefined>(undefined);
+  const [suggestionsCache, setSuggestionsCache] = useState<
+    Map<
+      string,
+      {
+        suggestions: string[];
+        timestamp: number;
+      }
+    >
+  >(new Map());
 
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
@@ -447,6 +471,87 @@ export function AIEditorProvider({
     [selectedSource, editHistory, parentInstance],
   );
 
+  const fetchSuggestions = useCallback(
+    async (
+      source: SourceLocation,
+      history: EditHistoryItem[],
+      lastEdit?: string,
+      excludedSuggestions?: string[]
+    ) => {
+      const CACHE_TTL = 30000; // 30 seconds
+
+      // Generate cache key
+      const cacheKey = `${source.componentName}:${source.elementContext?.tagName || "div"}:${lastEdit || "initial"}`;
+      console.log('[AI Editor] fetchSuggestions called. cacheKey:', cacheKey, 'lastEdit:', lastEdit, 'excludedSuggestions:', excludedSuggestions);
+
+      // Check cache (skip if we're excluding suggestions)
+      const cached = !excludedSuggestions?.length ? suggestionsCache.get(cacheKey) : null;
+      if (cached && Date.now() - cached.timestamp < CACHE_TTL) {
+        console.log('[AI Editor] Using cached suggestions');
+        setSuggestions(cached.suggestions);
+        return;
+      }
+
+      console.log('[AI Editor] Fetching new suggestions from API');
+      setSuggestionsLoading(true);
+
+      try {
+        const params = new URLSearchParams({
+          componentName: source.componentName,
+        });
+
+        if (source.elementContext?.tagName) {
+          params.append("elementTag", source.elementContext.tagName);
+        }
+        if (source.elementContext?.className) {
+          params.append("className", source.elementContext.className);
+        }
+        if (source.elementContext?.textContent) {
+          params.append("textContent", source.elementContext.textContent);
+        }
+        if (lastEdit) {
+          params.append("lastSuggestion", lastEdit);
+        }
+        if (history.length > 0) {
+          params.append(
+            "editHistory",
+            JSON.stringify(
+              history
+                .slice(-3)
+                .map((h) => ({ suggestion: h.suggestion, success: h.success }))
+            )
+          );
+        }
+        if (excludedSuggestions && excludedSuggestions.length > 0) {
+          params.append("excludedSuggestions", JSON.stringify(excludedSuggestions));
+        }
+
+        const response = await fetch(`/api/ai-editor/suggestions?${params}`);
+        const data = await response.json();
+
+        if (data.success) {
+          setSuggestions(data.suggestions);
+          // Update cache
+          setSuggestionsCache((prev) => {
+            const newCache = new Map(prev);
+            newCache.set(cacheKey, {
+              suggestions: data.suggestions,
+              timestamp: Date.now(),
+            });
+            return newCache;
+          });
+        } else {
+          setSuggestions([]);
+        }
+      } catch (error) {
+        setSuggestions([]);
+      } finally {
+        setSuggestionsLoading(false);
+      }
+    },
+    [suggestionsCache, setSuggestions, setSuggestionsLoading, setSuggestionsCache]
+  );
+
   const handleSelect = useCallback(
     (element: Element, source: SourceLocation) => {
       setSelectedDOMElement(element);
@@ -481,6 +586,11 @@ export function AIEditorProvider({
         editHistory,
         setEditHistory,
         submitEdit,
+        suggestions,
+        suggestionsLoading,
+        lastAppliedSuggestion,
+        setLastAppliedSuggestion,
+        fetchSuggestions,
       }}
     >
       {children}
@@ -561,6 +671,11 @@ function EditorOverlay({
     selectedDOMElement,
     editHistory,
     setEditHistory,
+    suggestions,
+    suggestionsLoading,
+    lastAppliedSuggestion,
+    setLastAppliedSuggestion,
+    fetchSuggestions,
   } = useAIEditor();
   const [hoveredSource, setHoveredSource] = useState<SourceLocation | null>(
     null,
@@ -582,6 +697,11 @@ function EditorOverlay({
   const [parsedComponentName, setParsedComponentName] = useState<string | null>(
     null,
   );
+
+  // Collapsible sections state
+  const [isSourcePreviewExpanded, setIsSourcePreviewExpanded] = useState(false);
+  const [isParentPreviewExpanded, setIsParentPreviewExpanded] = useState(false);
+  const [isEditHistoryExpanded, setIsEditHistoryExpanded] = useState(true);
 
   const isDark = theme === "dark";
 
@@ -618,6 +738,7 @@ function EditorOverlay({
   useEffect(() => {
     if (selectedSource) {
       refreshCodePreview(selectedSource);
+      fetchSuggestions(selectedSource, []);
 
       // Fetch absolute path
       fetch(
@@ -631,6 +752,7 @@ function EditorOverlay({
       setAbsolutePath(null);
       setParsedComponentName(null);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedSource, refreshCodePreview]);
 
   // Mouse tracking
@@ -726,17 +848,22 @@ function EditorOverlay({
 
   const handleSubmit = async () => {
     if (!suggestion.trim()) return;
+    const appliedSuggestion = suggestion; // Save before clearing
     const res = await submitEdit(suggestion);
     setResult(res);
     // Don't auto-reload, let user continue editing or manually finish
     if (res.success) {
       setSuggestion(""); // Clear input for next edit
+      setLastAppliedSuggestion(appliedSuggestion); // Save for refresh button
 
       // Refresh code preview to show the updated code
       if (selectedSource) {
         // Small delay to ensure file write completes
         await new Promise(resolve => setTimeout(resolve, 100));
         await refreshCodePreview(selectedSource);
+        // Regenerate suggestions based on the edit that was just applied
+        console.log('[AI Editor] Fetching suggestions after edit:', appliedSuggestion);
+        fetchSuggestions(selectedSource, editHistory, appliedSuggestion);
       }
 
       // Reset result after a delay
@@ -1206,18 +1333,30 @@ function EditorOverlay({
 
           {code && (
             <div style={{ marginBottom: 20 }}>
-              <div
+              <button
+                onClick={() => setIsSourcePreviewExpanded(!isSourcePreviewExpanded)}
                 style={{
                   fontSize: 11,
                   fontWeight: 600,
                   marginBottom: 8,
                   color: c.muted,
                   textTransform: "uppercase",
+                  background: "transparent",
+                  border: "none",
+                  padding: 0,
+                  cursor: "pointer",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 6,
                 }}
               >
+                <span style={{ fontSize: 10 }}>
+                  {isSourcePreviewExpanded ? "▼" : "▶"}
+                </span>
                 Source Preview
-              </div>
-              <SyntaxHighlighter
+              </button>
+              {isSourcePreviewExpanded && (
+                <SyntaxHighlighter
                 language="tsx"
                 style={isDark ? vscDarkPlus : vs}
                 showLineNumbers={true}
@@ -1258,23 +1397,36 @@ function EditorOverlay({
               >
                 {code}
               </SyntaxHighlighter>
+              )}
             </div>
           )}
 
           {parentInstance && (
             <div style={{ marginBottom: 20 }}>
-              <div
+              <button
+                onClick={() => setIsParentPreviewExpanded(!isParentPreviewExpanded)}
                 style={{
                   fontSize: 11,
                   fontWeight: 600,
                   marginBottom: 8,
                   color: c.muted,
                   textTransform: "uppercase",
+                  background: "transparent",
+                  border: "none",
+                  padding: 0,
+                  cursor: "pointer",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 6,
                 }}
               >
+                <span style={{ fontSize: 10 }}>
+                  {isParentPreviewExpanded ? "▼" : "▶"}
+                </span>
                 Used In: {parentInstance.componentName} ({parentInstance.filePath})
-              </div>
-              <SyntaxHighlighter
+              </button>
+              {isParentPreviewExpanded && (
+                <SyntaxHighlighter
                 language="tsx"
                 style={isDark ? vscDarkPlus : vs}
                 showLineNumbers={true}
@@ -1313,23 +1465,36 @@ function EditorOverlay({
               >
                 {parentInstance.content}
               </SyntaxHighlighter>
+              )}
             </div>
           )}
 
           {editHistory.length > 0 && (
             <div style={{ marginBottom: 20 }}>
-              <div
+              <button
+                onClick={() => setIsEditHistoryExpanded(!isEditHistoryExpanded)}
                 style={{
                   fontSize: 11,
                   fontWeight: 600,
                   marginBottom: 8,
                   color: c.muted,
                   textTransform: "uppercase",
+                  background: "transparent",
+                  border: "none",
+                  padding: 0,
+                  cursor: "pointer",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 6,
                 }}
               >
+                <span style={{ fontSize: 10 }}>
+                  {isEditHistoryExpanded ? "▼" : "▶"}
+                </span>
                 Edit History ({editHistory.length})
-              </div>
-              <div
+              </button>
+              {isEditHistoryExpanded && (
+                <div
                 style={{
                   background: c.bgAlt,
                   borderRadius: 10,
@@ -1510,6 +1675,7 @@ function EditorOverlay({
                   );
                 })}
               </div>
+              )}
             </div>
           )}
 
@@ -1553,6 +1719,145 @@ function EditorOverlay({
               }}
             />
           </div>
+
+          {/* Suggestion Chips */}
+          {(suggestions.length > 0 || suggestionsLoading) && (
+            <div style={{ marginBottom: 20 }}>
+              <div
+                style={{
+                  fontSize: 11,
+                  fontWeight: 600,
+                  marginBottom: 8,
+                  color: c.muted,
+                  textTransform: "uppercase",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                }}
+              >
+                Quick Suggestions
+                {suggestionsLoading ? (
+                  <div
+                    style={{
+                      width: 12,
+                      height: 12,
+                      border: "2px solid transparent",
+                      borderTopColor: c.accent,
+                      borderRadius: "50%",
+                      animation: "ai-editor-spin 0.8s linear infinite",
+                    }}
+                  />
+                ) : (
+                  suggestions.length > 0 && selectedSource && (
+                    <button
+                      onClick={() => {
+                        console.log('[AI Editor] Refreshing suggestions, excluding:', suggestions);
+                        fetchSuggestions(selectedSource, editHistory, lastAppliedSuggestion, suggestions);
+                      }}
+                      disabled={isLoading}
+                      style={{
+                        background: "transparent",
+                        border: "none",
+                        padding: 4,
+                        cursor: isLoading ? "wait" : "pointer",
+                        color: c.muted,
+                        fontSize: 14,
+                        display: "flex",
+                        alignItems: "center",
+                        transition: "all 0.15s ease",
+                      }}
+                      onMouseEnter={(e) => {
+                        if (!isLoading) {
+                          e.currentTarget.style.color = c.accent;
+                          e.currentTarget.style.transform = "rotate(180deg)";
+                        }
+                      }}
+                      onMouseLeave={(e) => {
+                        if (!isLoading) {
+                          e.currentTarget.style.color = c.muted;
+                          e.currentTarget.style.transform = "rotate(0deg)";
+                        }
+                      }}
+                      title="Get different suggestions"
+                    >
+                      ↻
+                    </button>
+                  )
+                )}
+              </div>
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: 8,
+                }}
+              >
+                {suggestionsLoading ? (
+                  // Loading skeletons
+                  Array.from({ length: 6 }).map((_, idx) => (
+                    <div
+                      key={idx}
+                      style={{
+                        padding: "8px 14px",
+                        borderRadius: 8,
+                        background: c.bgAlt,
+                        border: `1px solid ${c.border}`,
+                        fontSize: 13,
+                        height: 34,
+                        width: Math.random() * 60 + 80, // Variable width
+                        opacity: 0.5,
+                      }}
+                    />
+                  ))
+                ) : (
+                  suggestions.map((suggestionText: string, idx: number) => (
+                    <button
+                      key={idx}
+                      onClick={(e) => {
+                        if (e.metaKey || e.ctrlKey) {
+                          // Cmd+Click: populate and submit immediately
+                          setSuggestion(suggestionText);
+                          setTimeout(() => handleSubmit(), 50);
+                        } else {
+                          // Normal click: populate textarea
+                          setSuggestion(suggestionText);
+                        }
+                      }}
+                      disabled={isLoading}
+                      style={{
+                        padding: "8px 14px",
+                        borderRadius: 8,
+                        border: `1px solid ${c.border}`,
+                        background: c.bgAlt,
+                        color: c.text,
+                        fontSize: 13,
+                        cursor: isLoading ? "wait" : "pointer",
+                        transition: "all 0.15s ease",
+                        whiteSpace: "nowrap",
+                      }}
+                      onMouseEnter={(e) => {
+                        if (!isLoading) {
+                          e.currentTarget.style.background = c.accent + "20";
+                          e.currentTarget.style.borderColor = c.accent;
+                          e.currentTarget.style.transform = "translateY(-1px)";
+                        }
+                      }}
+                      onMouseLeave={(e) => {
+                        if (!isLoading) {
+                          e.currentTarget.style.background = c.bgAlt;
+                          e.currentTarget.style.borderColor = c.border;
+                          e.currentTarget.style.transform = "translateY(0)";
+                        }
+                      }}
+                      title="Click to use • Cmd+Click to apply immediately"
+                    >
+                      {suggestionText}
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
 
           {result && (
             <div

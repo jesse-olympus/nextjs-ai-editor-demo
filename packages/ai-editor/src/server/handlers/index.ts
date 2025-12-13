@@ -10,6 +10,7 @@ import { handleUndo } from "./undo";
 import { handleResolve } from "./resolve";
 import { handleAbsolutePath } from "./absolute-path";
 import { handleValidateSession } from "./validate-session";
+import { handleSuggestions } from "./suggestions";
 
 /**
  * Catch-all handler for AI editor routes
@@ -21,6 +22,7 @@ import { handleValidateSession } from "./validate-session";
  * - POST /api/ai-editor/resolve -> handleResolve
  * - GET  /api/ai-editor/absolute-path -> handleAbsolutePath
  * - POST /api/ai-editor/validate-session -> handleValidateSession
+ * - GET  /api/ai-editor/suggestions -> handleSuggestions
  */
 export async function handleAIEditorRequest(
   req: NextRequest,
@@ -48,6 +50,9 @@ export async function handleAIEditorRequest(
       break;
     case "validate-session":
       if (method === "POST") return handleValidateSession(req);
+      break;
+    case "suggestions":
+      if (method === "GET") return handleSuggestions(req);
       break;
   }
 

@@ -8,6 +8,7 @@ export { handleUndo } from "./handlers/undo";
 export { handleResolve } from "./handlers/resolve";
 export { handleAbsolutePath } from "./handlers/absolute-path";
 export { handleValidateSession } from "./handlers/validate-session";
+export { handleSuggestions } from "./handlers/suggestions";
 
 // Re-export utilities for advanced use cases
 export * from "./utils/file-system";
