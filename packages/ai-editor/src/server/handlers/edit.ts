@@ -5,7 +5,6 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import fs from "fs/promises";
-import * as parser from "@babel/parser";
 import { ChatAnthropic } from "@langchain/anthropic";
 import { HumanMessage, SystemMessage } from "@langchain/core/messages";
 import {
@@ -16,6 +15,7 @@ import {
 import {
   parseFile,
   findTargetElement,
+  validateGeneratedCode,
 } from "../utils/ast";
 import type { ElementContext } from "../../shared/types";
 
@@ -299,6 +299,7 @@ export async function handleEdit(req: NextRequest): Promise<NextResponse> {
         start: startLineToReplace,
         end: endLineToReplace,
       },
+      editedFile: filePath, // Indicate which file was edited
     });
   } catch (error) {
     console.error("AI Editor error:", error);
@@ -525,59 +526,6 @@ function cleanGeneratedCode(code: string, baseIndentation: string): string {
   return marker + code;
 }
 
-function validateGeneratedCode(newCode: string, originalCode: string, fileContent?: string): boolean {
-  // Try to parse the new code as JSX
-  try {
-    // Check if it's a full component/function declaration
-    const isFullComponent = /^(export\s+)?(default\s+)?function\s+\w+/.test(newCode.trim()) ||
-                           /^(export\s+)?(default\s+)?const\s+\w+\s*=/.test(newCode.trim());
-
-    if (isFullComponent) {
-      // For full components, include any interface/type definitions from the original file
-      let codeToValidate = newCode;
-      if (fileContent) {
-        const interfaceMatches = fileContent.match(/^(interface|type)\s+\w+[^}]*\}/gm);
-        if (interfaceMatches) {
-          codeToValidate = interfaceMatches.join('\n\n') + '\n\n' + newCode;
-        }
-      }
-
-      // Parse as a full module
-      parser.parse(codeToValidate, {
-        sourceType: "module",
-        plugins: ["jsx", "typescript"],
-      });
-    } else {
-      // Wrap in a function to make it valid
-      const wrapped = `function _() { return (${newCode}); }`;
-      parser.parse(wrapped, {
-        sourceType: "module",
-        plugins: ["jsx", "typescript"],
-      });
-    }
-  } catch (e) {
-    console.error("Generated code parse error:", e);
-    return false;
-  }
-
-  // Check brace/tag balance
-  const origBraces = (originalCode.match(/[{}]/g) || []).length;
-  const newBraces = (newCode.match(/[{}]/g) || []).length;
-  const origTags = (originalCode.match(/[<>]/g) || []).length;
-  const newTags = (newCode.match(/[<>]/g) || []).length;
-
-  // Allow some variance but flag major differences
-  if (
-    Math.abs(origBraces - newBraces) > 4 ||
-    Math.abs(origTags - newTags) > 4
-  ) {
-    console.warn(
-      `Structure changed significantly: braces ${origBraces}->${newBraces}, tags ${origTags}->${newTags}`,
-    );
-  }
-
-  return true;
-}
 
 // =============================================================================
 // UTILITIES

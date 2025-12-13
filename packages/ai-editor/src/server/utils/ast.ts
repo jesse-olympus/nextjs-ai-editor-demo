@@ -53,6 +53,110 @@ export function parseFile(content: string): t.File | null {
   }
 }
 
+/**
+ * Extract the component name from an AST
+ * Looks for both default and named exports
+ */
+export function extractComponentName(ast: t.File): string | null {
+  let componentName: string | null = null;
+
+  traverse(ast, {
+    ExportDefaultDeclaration(path: NodePath<t.ExportDefaultDeclaration>) {
+      if (t.isFunctionDeclaration(path.node.declaration)) {
+        componentName = path.node.declaration.id?.name || null;
+      } else if (t.isArrowFunctionExpression(path.node.declaration)) {
+        // Handle: export default () => <div>...</div>
+        componentName = "default";
+      } else if (t.isIdentifier(path.node.declaration)) {
+        // Handle: const Foo = () => {}; export default Foo;
+        componentName = path.node.declaration.name;
+      }
+    },
+    ExportNamedDeclaration(path: NodePath<t.ExportNamedDeclaration>) {
+      if (t.isFunctionDeclaration(path.node.declaration)) {
+        componentName = path.node.declaration.id?.name || null;
+      } else if (t.isVariableDeclaration(path.node.declaration)) {
+        // Handle: export const Foo = () => {}
+        const declarator = path.node.declaration.declarations[0];
+        if (t.isIdentifier(declarator.id)) {
+          componentName = declarator.id.name;
+        }
+      }
+    },
+  });
+
+  return componentName;
+}
+
+// =============================================================================
+// VALIDATION
+// =============================================================================
+
+/**
+ * Validate that generated code is syntactically correct
+ * Checks if code can be parsed and maintains reasonable structure balance
+ */
+export function validateGeneratedCode(
+  newCode: string,
+  originalCode: string,
+  fileContent?: string,
+): boolean {
+  // Try to parse the new code as JSX
+  try {
+    // Check if it's a full component/function declaration
+    const isFullComponent =
+      /^(export\s+)?(default\s+)?function\s+\w+/.test(newCode.trim()) ||
+      /^(export\s+)?(default\s+)?const\s+\w+\s*=/.test(newCode.trim());
+
+    if (isFullComponent) {
+      // For full components, include any interface/type definitions from the original file
+      let codeToValidate = newCode;
+      if (fileContent) {
+        const interfaceMatches = fileContent.match(
+          /^(interface|type)\s+\w+[^}]*\}/gm,
+        );
+        if (interfaceMatches) {
+          codeToValidate = interfaceMatches.join("\n\n") + "\n\n" + newCode;
+        }
+      }
+
+      // Parse as a full module
+      parser.parse(codeToValidate, {
+        sourceType: "module",
+        plugins: ["jsx", "typescript"],
+      });
+    } else {
+      // Wrap in a function to make it valid
+      const wrapped = `function _() { return (${newCode}); }`;
+      parser.parse(wrapped, {
+        sourceType: "module",
+        plugins: ["jsx", "typescript"],
+      });
+    }
+  } catch (e) {
+    console.error("Generated code parse error:", e);
+    return false;
+  }
+
+  // Check brace/tag balance
+  const origBraces = (originalCode.match(/[{}]/g) || []).length;
+  const newBraces = (newCode.match(/[{}]/g) || []).length;
+  const origTags = (originalCode.match(/[<>]/g) || []).length;
+  const newTags = (newCode.match(/[<>]/g) || []).length;
+
+  // Allow some variance but flag major differences
+  if (
+    Math.abs(origBraces - newBraces) > 4 ||
+    Math.abs(origTags - newTags) > 4
+  ) {
+    console.warn(
+      `Structure changed significantly: braces ${origBraces}->${newBraces}, tags ${origTags}->${newTags}`,
+    );
+  }
+
+  return true;
+}
+
 // =============================================================================
 // ELEMENT FINDING
 // =============================================================================

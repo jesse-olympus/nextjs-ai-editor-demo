@@ -50,6 +50,7 @@ export interface PersistedSession {
     error?: string;
     timestamp: number;
     fileSnapshot?: string; // For undo
+    editedFilePath?: string; // Path of file that was actually edited (may differ from sourceLocation.filePath if parent was edited)
     modifiedLines?: { start: number; end: number };
     generatedCode?: string;
   }>;

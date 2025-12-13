@@ -4,16 +4,13 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import fs from "fs/promises";
-import traverse from "@babel/traverse";
-import type { NodePath } from "@babel/traverse";
-import * as t from "@babel/types";
 import {
   validateDevMode,
   normalizePath,
   resolveFilePath,
 } from "../utils/file-system";
 import { parseDebugStack, resolveOriginalPosition } from "../utils/source-map";
-import { parseFile, findTargetElement } from "../utils/ast";
+import { parseFile, findTargetElement, extractComponentName } from "../utils/ast";
 import type { ElementContext } from "../../shared/types";
 
 export async function handleRead(req: NextRequest): Promise<NextResponse> {
@@ -86,19 +83,7 @@ export async function handleRead(req: NextRequest): Promise<NextResponse> {
   }
 
   // Extract component name from file (try both default and named exports)
-  let componentName = "";
-  traverse(ast, {
-    ExportDefaultDeclaration(path: NodePath<t.ExportDefaultDeclaration>) {
-      if (t.isFunctionDeclaration(path.node.declaration)) {
-        componentName = path.node.declaration.id?.name || "";
-      }
-    },
-    ExportNamedDeclaration(path: NodePath<t.ExportNamedDeclaration>) {
-      if (t.isFunctionDeclaration(path.node.declaration)) {
-        componentName = path.node.declaration.id?.name || "";
-      }
-    },
-  });
+  const componentName = extractComponentName(ast);
 
   if (!componentName) {
     // Fallback: return full file

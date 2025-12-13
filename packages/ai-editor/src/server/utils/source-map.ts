@@ -6,6 +6,7 @@
 import { SourceMapConsumer } from "@jridgewell/source-map";
 import fs from "fs/promises";
 import path from "path";
+import { cleanPath, normalizeSourcePath, shouldSkipPath } from "../../shared/path-utils";
 
 interface CompiledPosition {
   filePath: string;
@@ -67,9 +68,9 @@ export function parseDebugStack(stack: string | any): CompiledPosition | null {
       // With turbopack, preserve the full file path (don't clean webpack patterns)
       // The path is already the compiled file path we need
       // Handle about://React/Server/file://... format
-      filePath = cleanPathTurbopack(filePath);
+      filePath = cleanPath(filePath);
 
-      if (!shouldSkip(filePath)) {
+      if (!shouldSkipPath(filePath)) {
         console.log("parseDebugStack extracted:", { filePath, line, column });
         return { filePath, line, column, chunkId };
       }
@@ -123,9 +124,9 @@ export function parseDebugStackFrames(stack: string | any): CompiledPosition[] {
         filePath = filePath.replace(/\?[^:]*$/, "");
       }
 
-      filePath = cleanPathTurbopack(filePath);
+      filePath = cleanPath(filePath);
 
-      if (!shouldSkip(filePath)) {
+      if (!shouldSkipPath(filePath)) {
         positions.push({ filePath, line, column, chunkId });
 
         // Get up to 2 frames: component definition and parent instance
@@ -138,71 +139,6 @@ export function parseDebugStackFrames(stack: string | any): CompiledPosition[] {
   return positions;
 }
 
-/**
- * Clean paths for turbopack - preserve full file paths, only clean protocol prefixes
- */
-function cleanPathTurbopack(p: string): string {
-  // Remove protocol prefixes but preserve the actual file path
-  // Handle about://React/Server/file://... format from React Server Components
-  let cleaned = p;
-
-  // Remove about://React/Server/ prefix first (this wraps file:// URLs)
-  cleaned = cleaned.replace(/^about:\/\/React\/Server\//, "");
-
-  // Remove file:// protocol (may appear after about://React/Server/)
-  if (cleaned.startsWith("file://")) {
-    cleaned = cleaned.replace(/^file:\/\//, "");
-  }
-
-  // Decode URL-encoded paths (e.g., %5B becomes [, %5D becomes ])
-  try {
-    if (cleaned.includes("%")) {
-      cleaned = decodeURIComponent(cleaned);
-    }
-  } catch (e) {
-    // If decoding fails, continue with original
-    console.warn("Failed to decode URL-encoded path:", cleaned, e);
-  }
-
-  // Remove other protocol prefixes
-  cleaned = cleaned
-    .replace(/^webpack-internal:\/\/\/\([^)]+\)\/\.\//, "")
-    .replace(/^webpack-internal:\/\/\/\([^)]+\)\//, "")
-    .replace(/^webpack-internal:\/\//, "")
-    .replace(/^webpack:\/\/[^/]*\//, "")
-    .replace(/^\([^)]+\)\//, "")
-    .replace(/\?.*$/, "");
-
-  // If the path starts with .next, it's likely a compiled file path - preserve it
-  if (cleaned.startsWith(".next/") || path.isAbsolute(cleaned)) {
-    return cleaned;
-  }
-
-  return cleaned;
-}
-
-/**
- * Clean webpack-internal paths to get the actual file path (legacy, for non-turbopack)
- */
-function cleanPath(p: string): string {
-  return cleanPathTurbopack(p);
-}
-function normalizeSourcePath(source: string, projectRoot: string): string {
-  let cleaned = cleanPath(source);
-  cleaned = cleaned.replace(/\\/g, "/");
-  if (cleaned.startsWith(projectRoot)) {
-    cleaned = cleaned.substring(projectRoot.length + 1);
-  }
-  return cleaned.replace(/^\/+/, "");
-}
-
-/**
- * Check if path should be skipped
- */
-function shouldSkip(p: string): boolean {
-  if (!p) return true;
-  return ["node_modules", "next/dist", "react-dom"].some((s) => p.includes(s));
-}
 
 /**
  * Resolve original source position from compiled position
@@ -220,8 +156,8 @@ export async function resolveOriginalPosition(
     let compiledFilePath = compiledPos.filePath;
 
     // Normalize the path (handle file:// URLs, URL encoding, etc.)
-    compiledFilePath = cleanPathTurbopack(compiledFilePath);
-    console.log("After cleanPathTurbopack:", compiledFilePath);
+    compiledFilePath = cleanPath(compiledFilePath);
+    console.log("After cleanPath:", compiledFilePath);
 
     // Check if it's an HTTP URL (from dev server)
     if (compiledFilePath.startsWith("http://") || compiledFilePath.startsWith("https://")) {
