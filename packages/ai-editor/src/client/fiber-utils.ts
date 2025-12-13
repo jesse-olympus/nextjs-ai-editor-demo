@@ -678,27 +678,43 @@ export function findParentComponentFromFiber(
 // =============================================================================
 
 export function getSourceFromElement(element: Element): SourceLocation | null {
-  // Walk up DOM to find element with fiber
+  // Walk up DOM to find element with fiber that has source location info
+  // This is important: we want the element that corresponds to the line number,
+  // not a deeply nested child element
   let current: Element | null = element;
-  let fiber: FiberNode | null = null;
+  let elementWithSource: Element | null = null;
+  let fiberWithSource: FiberNode | null = null;
 
   while (current && current !== document.body) {
-    fiber = getFiberFromElement(current);
-    if (fiber) break;
+    const fiber = getFiberFromElement(current);
+    if (fiber) {
+      // Check if this fiber has source location info
+      const hasSourceInfo =
+        fiber._debugSource?.fileName ||
+        fiber._debugStack ||
+        (fiber._debugOwner && typeof fiber._debugOwner === 'object');
+
+      if (hasSourceInfo && !fiberWithSource) {
+        // First fiber with source info - this is the element we want
+        elementWithSource = current;
+        fiberWithSource = fiber;
+      }
+    }
     current = current.parentElement;
   }
 
-  if (!fiber) return null;
+  if (!fiberWithSource || !elementWithSource) return null;
 
-  const source = findSourceFromFiber(fiber);
+  const source = findSourceFromFiber(fiberWithSource);
   if (!source) return null;
 
-  // Add element context for precise matching
-  const elementContext = captureElementContext(element, fiber);
+  // Capture element context from the element that has source info,
+  // not from the originally clicked element
+  const elementContext = captureElementContext(elementWithSource, fiberWithSource);
 
   // Find parent component from Fiber tree
   const parentComponent = findParentComponentFromFiber(
-    fiber,
+    fiberWithSource,
     source.componentName,
   );
 

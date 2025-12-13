@@ -182,6 +182,7 @@ interface EditHistoryItem {
   id: string; // Unique identifier for each edit
   suggestion: string;
   success: boolean;
+  pending?: boolean; // True while edit is in progress
   error?: string;
   timestamp: number;
   // Undo support
@@ -340,6 +341,20 @@ export function AIEditorProvider({
       if (!selectedSource)
         return { success: false, error: "No element selected" };
 
+      // Generate unique ID for this edit
+      const editId =
+        Date.now().toString(36) + Math.random().toString(36).substring(2);
+
+      // Immediately add pending edit to history
+      const pendingEdit: EditHistoryItem = {
+        id: editId,
+        suggestion,
+        success: false,
+        pending: true,
+        timestamp: Date.now(),
+      };
+      setEditHistory((prev) => [...prev, pendingEdit]);
+
       setIsLoading(true);
       try {
         const res = await fetch("/api/ai-editor/edit", {
@@ -365,15 +380,12 @@ export function AIEditorProvider({
         });
         const result = await res.json();
 
-        // Generate unique ID for this edit
-        const editId =
-          Date.now().toString(36) + Math.random().toString(36).substring(2);
-
-        // Create new history item
-        const newHistoryItem = {
+        // Update the pending edit with the result
+        const completedEdit: EditHistoryItem = {
           id: editId,
           suggestion,
           success: result.success,
+          pending: false,
           error: result.error,
           timestamp: Date.now(),
           fileSnapshot: result.fileSnapshot,
@@ -382,8 +394,10 @@ export function AIEditorProvider({
           modifiedLines: result.modifiedLines,
         };
 
-        // Add to history
-        setEditHistory((prev) => [...prev, newHistoryItem]);
+        // Replace pending edit with completed result
+        setEditHistory((prev) =>
+          prev.map((item) => (item.id === editId ? completedEdit : item))
+        );
 
         // Save session to localStorage
         if (ENABLE_SESSION_PERSISTENCE && selectedSource && result.fileSnapshot) {
@@ -394,7 +408,7 @@ export function AIEditorProvider({
               version: "1.0.0",
               lastModified: Date.now(),
               sourceLocation: selectedSource,
-              editHistory: [...editHistory, newHistoryItem],
+              editHistory: [...editHistory, completedEdit],
               fileValidation: {
                 lastKnownHash: hash,
                 lastKnownSize: result.fileSnapshot.length,
@@ -415,18 +429,16 @@ export function AIEditorProvider({
         return result;
       } catch (err) {
         const error = String(err);
-        const editId =
-          Date.now().toString(36) + Math.random().toString(36).substring(2);
-        setEditHistory((prev) => [
-          ...prev,
-          {
-            id: editId,
-            suggestion,
-            success: false,
-            error,
-            timestamp: Date.now(),
-          },
-        ]);
+
+        // Update pending edit with error
+        setEditHistory((prev) =>
+          prev.map((item) =>
+            item.id === editId
+              ? { ...item, success: false, pending: false, error }
+              : item
+          )
+        );
+
         return { success: false, error };
       } finally {
         setIsLoading(false);
@@ -439,8 +451,9 @@ export function AIEditorProvider({
     (element: Element, source: SourceLocation) => {
       setSelectedDOMElement(element);
       setSelectedSource(source);
-      // Clear edit history when selecting a new component
+      // Clear edit history and parent instance when selecting a new component
       setEditHistory([]);
+      setParentInstance(null);
 
       resolveSourceLocation(source).then((resolved) => {
         if (resolved) {
@@ -448,7 +461,7 @@ export function AIEditorProvider({
         }
       });
     },
-    [setSelectedDOMElement, setSelectedSource],
+    [setSelectedDOMElement, setSelectedSource, setParentInstance],
   );
 
   if (process.env.NODE_ENV !== "development") {
@@ -590,9 +603,8 @@ function EditorOverlay({
         setCodeLineStart(data.lineStart || 1);
         setTargetStartLine(data.targetStartLine || null);
         setTargetEndLine(data.targetEndLine || null);
-        if (data.parentInstance) {
-          setParentInstance(data.parentInstance);
-        }
+        // Always update parentInstance, even if null (to clear old values)
+        setParentInstance(data.parentInstance || null);
         if (data.componentName) {
           setParsedComponentName(data.componentName);
         }
@@ -901,6 +913,14 @@ function EditorOverlay({
       className="ai-editor-ui"
       style={{ fontFamily: "system-ui, sans-serif" }}
     >
+      <style>
+        {`
+          @keyframes ai-editor-spin {
+            from { transform: rotate(0deg); }
+            to { transform: rotate(360deg); }
+          }
+        `}
+      </style>
       {/* Highlight */}
       {hoveredRect && !selectedSource && (
         <div
@@ -1349,14 +1369,27 @@ function EditorOverlay({
                               marginBottom: 4,
                             }}
                           >
-                            <span
-                              style={{
-                                color: item.success ? c.success : c.error,
-                                fontSize: 16,
-                              }}
-                            >
-                              {item.success ? "✓" : "✗"}
-                            </span>
+                            {item.pending ? (
+                              <div
+                                style={{
+                                  width: 16,
+                                  height: 16,
+                                  border: "2px solid transparent",
+                                  borderTopColor: c.accent,
+                                  borderRadius: "50%",
+                                  animation: "ai-editor-spin 0.8s linear infinite",
+                                }}
+                              />
+                            ) : (
+                              <span
+                                style={{
+                                  color: item.success ? c.success : c.error,
+                                  fontSize: 16,
+                                }}
+                              >
+                                {item.success ? "✓" : "✗"}
+                              </span>
+                            )}
                             <span
                               style={{
                                 fontSize: 11,
@@ -1389,7 +1422,7 @@ function EditorOverlay({
                           )}
                         </div>
                         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                          {isLastEdit && hasSnapshot && (
+                          {isLastEdit && hasSnapshot && !item.pending && (
                             <>
                               <button
                                 onClick={handleUndo}
@@ -1447,25 +1480,25 @@ function EditorOverlay({
                           )}
                           <button
                             onClick={() => handleRetry(idx)}
-                            disabled={isLoading}
+                            disabled={isLoading || item.pending}
                             style={{
                               padding: "4px 10px",
                               fontSize: 11,
                               borderRadius: 6,
                               border: "none",
-                              background: isLoading ? c.muted : c.accent,
+                              background: isLoading || item.pending ? c.muted : c.accent,
                               color: "#fff",
                               fontWeight: 600,
-                              cursor: isLoading ? "wait" : "pointer",
+                              cursor: isLoading || item.pending ? "wait" : "pointer",
                               whiteSpace: "nowrap",
                             }}
                             title="Retry this edit"
                             onMouseEnter={(e) => {
-                              if (!isLoading)
+                              if (!isLoading && !item.pending)
                                 e.currentTarget.style.background = "#6366f1";
                             }}
                             onMouseLeave={(e) => {
-                              if (!isLoading)
+                              if (!isLoading && !item.pending)
                                 e.currentTarget.style.background = c.accent;
                             }}
                           >

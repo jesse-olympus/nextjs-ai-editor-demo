@@ -10,7 +10,11 @@ import {
   resolveFilePath,
 } from "../utils/file-system";
 import { parseDebugStack, resolveOriginalPosition } from "../utils/source-map";
-import { parseFile, findTargetElement, extractComponentName } from "../utils/ast";
+import {
+  parseFile,
+  findTargetElement,
+  extractComponentName,
+} from "../utils/ast";
 import type { ElementContext } from "../../shared/types";
 
 export async function handleRead(req: NextRequest): Promise<NextResponse> {
@@ -154,21 +158,33 @@ export async function handleRead(req: NextRequest): Promise<NextResponse> {
       // If we have parent component name from Fiber tree (_debugOwner.owner.name),
       // use parseDebugStack to resolve the parent's position from its debugLocation
       if (resolvedParentComponentName && parentDebugStack) {
-        console.log(`[/read] Resolving parent "${resolvedParentComponentName}" from debugStack`);
+        console.log(
+          `[/read] Resolving parent "${resolvedParentComponentName}" from debugStack`,
+        );
         const compiledPos = parseDebugStack(parentDebugStack);
         if (compiledPos) {
-          console.log(`[/read] Parsed position: ${compiledPos.filePath}:${compiledPos.line}:${compiledPos.column}`);
-          const originalPos = await resolveOriginalPosition(compiledPos, projectRoot);
+          console.log(
+            `[/read] Parsed position: ${compiledPos.filePath}:${compiledPos.line}:${compiledPos.column}`,
+          );
+          const originalPos = await resolveOriginalPosition(
+            compiledPos,
+            projectRoot,
+          );
           if (originalPos) {
             resolvedParentPath = originalPos.source;
             resolvedParentLine = originalPos.line;
-            console.log(`[/read] Resolved to: ${resolvedParentComponentName} in ${resolvedParentPath}:${resolvedParentLine}`);
+            console.log(
+              `[/read] Resolved to: ${resolvedParentComponentName} in ${resolvedParentPath}:${resolvedParentLine}`,
+            );
           }
         }
       }
 
       const normalizedParentPath = normalizePath(resolvedParentPath);
-      const absoluteParentPath = await resolveFilePath(projectRoot, normalizedParentPath);
+      const absoluteParentPath = await resolveFilePath(
+        projectRoot,
+        normalizedParentPath,
+      );
 
       if (absoluteParentPath && resolvedParentComponentName) {
         const parentContent = await fs.readFile(absoluteParentPath, "utf-8");
@@ -186,7 +202,9 @@ export async function handleRead(req: NextRequest): Promise<NextResponse> {
               // Key is numeric (e.g., "0", "1", "2" from array.map((item, index) => ...))
               // Convert to 1-indexed nthOfType
               nthOfType = keyAsNumber + 1;
-              console.log(`[/read] Using childKey="${childKey}" as nthOfType=${nthOfType}`);
+              console.log(
+                `[/read] Using childKey="${childKey}" as nthOfType=${nthOfType}`,
+              );
             }
           }
 
@@ -216,7 +234,9 @@ export async function handleRead(req: NextRequest): Promise<NextResponse> {
               componentName: resolvedParentComponentName,
             };
 
-            console.log(`[/read] Found parent instance: ${resolvedParentComponentName} in ${resolvedParentPath}`);
+            console.log(
+              `[/read] Found parent instance: ${resolvedParentComponentName} in ${resolvedParentPath}`,
+            );
           }
         }
       }

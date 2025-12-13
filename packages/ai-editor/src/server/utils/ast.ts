@@ -174,7 +174,6 @@ export function findTargetElement(
   },
 ): TargetElementResult | null {
   const { componentName, lineNumber, elementContext } = options;
-  const matches: ElementMatch[] = [];
 
   // First, find the component function/class
   let componentNode: t.Node | null = null;
@@ -234,6 +233,8 @@ export function findTargetElement(
 
   // Find JSX elements within the component
   const allElementsByTag: Map<string, ElementMatch[]> = new Map();
+  const elementsAtLine: ElementMatch[] = [];
+
   traverse(ast, {
     JSXElement(path: NodePath<t.JSXElement>) {
       const loc = path.node.loc;
@@ -257,44 +258,66 @@ export function findTargetElement(
           .push({ node: path.node, startLine, endLine, score: 0 });
       }
 
-      // If we have element context, match against it
-      if (elementContext) {
-        const score = scoreElementMatch(path.node, elementContext, fileContent);
-        if (score > 0) {
-          matches.push({ node: path.node, startLine, endLine, score });
-        }
-      } else if (Math.abs(startLine - lineNumber) <= 5) {
-        // Fallback: find element near the hint line
-        matches.push({
-          node: path.node,
-          startLine,
-          endLine,
-          score: 100 - Math.abs(startLine - lineNumber),
-        });
+      // Collect elements that start at the target line number
+      if (startLine === lineNumber) {
+        elementsAtLine.push({ node: path.node, startLine, endLine, score: 0 });
       }
     },
   });
 
-  if (matches.length === 0) {
-    // Fallback: return component bounds
-    if (componentNode && componentStart > 0) {
+  // Strategy 1: If we have elements at the exact line, use those (TRUST THE LINE NUMBER)
+  if (elementsAtLine.length > 0) {
+    console.log(`   Found ${elementsAtLine.length} elements at line ${lineNumber}`);
+
+    // If only one element at this line, use it
+    if (elementsAtLine.length === 1) {
+      const target = elementsAtLine[0];
       return {
-        startLine: componentStart,
-        endLine: componentEnd,
+        startLine: target.startLine,
+        endLine: target.endLine,
         componentStart,
         componentEnd,
       };
     }
-    return null;
+
+    // Multiple elements at this line - use element context to disambiguate
+    if (elementContext) {
+      for (const elem of elementsAtLine) {
+        if (t.isJSXElement(elem.node)) {
+          const score = scoreElementMatch(elem.node, elementContext, fileContent);
+          elem.score = score;
+        }
+      }
+      elementsAtLine.sort((a, b) => b.score - a.score);
+
+      if (elementsAtLine[0].score > 0) {
+        console.log(`   Disambiguated using element context, score: ${elementsAtLine[0].score}`);
+        return {
+          startLine: elementsAtLine[0].startLine,
+          endLine: elementsAtLine[0].endLine,
+          componentStart,
+          componentEnd,
+        };
+      }
+    }
+
+    // No element context or no good match, just use first element
+    console.log(`   Using first element at line ${lineNumber}`);
+    return {
+      startLine: elementsAtLine[0].startLine,
+      endLine: elementsAtLine[0].endLine,
+      componentStart,
+      componentEnd,
+    };
   }
 
-  // Handle nthOfType - use ALL elements of that tag, not just scored matches
+  // Strategy 2: Use nthOfType as fallback (when no exact line match)
   if (elementContext?.nthOfType && elementContext.tagName) {
     const allOfTag = allElementsByTag.get(elementContext.tagName);
     if (allOfTag && allOfTag.length >= elementContext.nthOfType) {
       const target = allOfTag[elementContext.nthOfType - 1];
       console.log(
-        `   Using nthOfType=${elementContext.nthOfType}: found ${allOfTag.length} <${elementContext.tagName}> elements`,
+        `   No element at line ${lineNumber}, using nthOfType=${elementContext.nthOfType}: found ${allOfTag.length} <${elementContext.tagName}> elements`,
       );
       return {
         startLine: target.startLine,
@@ -309,15 +332,53 @@ export function findTargetElement(
     }
   }
 
-  // Return highest scoring match
-  matches.sort((a, b) => b.score - a.score);
-  const best = matches[0];
-  return {
-    startLine: best.startLine,
-    endLine: best.endLine,
-    componentStart,
-    componentEnd,
-  };
+  // Strategy 3: Fallback - search nearby
+  console.log(`   No elements at line ${lineNumber}, searching nearby`);
+  const nearbyElements: ElementMatch[] = [];
+
+  traverse(ast, {
+    JSXElement(path: NodePath<t.JSXElement>) {
+      const loc = path.node.loc;
+      if (!loc) return;
+
+      const startLine = loc.start.line;
+      const endLine = loc.end.line;
+
+      if (startLine < componentStart || endLine > componentEnd) return;
+
+      // Within 5 lines
+      if (Math.abs(startLine - lineNumber) <= 5) {
+        const score = elementContext
+          ? scoreElementMatch(path.node, elementContext, fileContent)
+          : 100 - Math.abs(startLine - lineNumber);
+        nearbyElements.push({ node: path.node, startLine, endLine, score });
+      }
+    },
+  });
+
+  if (nearbyElements.length > 0) {
+    nearbyElements.sort((a, b) => b.score - a.score);
+    console.log(`   Using nearby element at line ${nearbyElements[0].startLine}`);
+    return {
+      startLine: nearbyElements[0].startLine,
+      endLine: nearbyElements[0].endLine,
+      componentStart,
+      componentEnd,
+    };
+  }
+
+  // Strategy 4: Ultimate fallback - return component bounds
+  if (componentNode && componentStart > 0) {
+    console.log(`   Fallback: using component bounds`);
+    return {
+      startLine: componentStart,
+      endLine: componentEnd,
+      componentStart,
+      componentEnd,
+    };
+  }
+
+  return null;
 }
 
 // =============================================================================
