@@ -36,6 +36,15 @@ interface EditRequest {
   elementContext?: ElementContext;
   debugStack?: string;
   editHistory?: EditHistoryItem[];
+  parentInstance?: {
+    filePath: string;
+    content: string;
+    lineStart: number;
+    lineEnd: number;
+    usageLineStart: number;
+    usageLineEnd: number;
+    componentName: string;
+  };
 }
 
 // =============================================================================
@@ -55,6 +64,7 @@ export async function handleEdit(req: NextRequest): Promise<NextResponse> {
       suggestion,
       elementContext,
       editHistory,
+      parentInstance,
     } = body;
 
     const projectRoot = process.cwd();
@@ -168,6 +178,7 @@ export async function handleEdit(req: NextRequest): Promise<NextResponse> {
       componentStart: target.componentStart,
       componentEnd: target.componentEnd,
       editHistory: editHistory || [],
+      parentInstance,
     });
 
     if (!newCode) {
@@ -177,15 +188,61 @@ export async function handleEdit(req: NextRequest): Promise<NextResponse> {
       });
     }
 
-    // Check if AI returned full component or just target element
-    // The AI might return both, so look for the marker anywhere in the response
+    // Check if AI decided to edit parent instance instead
     console.log("Raw AI response length:", newCode.length);
-    console.log("Looking for // FULL_COMPONENT marker...");
+    const parentInstanceMatch = newCode.match(/\/\/ EDIT_PARENT_INSTANCE\s*\n([\s\S]+)/);
 
+    if (parentInstanceMatch && parentInstance) {
+      console.log("Found // EDIT_PARENT_INSTANCE marker, editing parent file instead");
+      const parentCode = parentInstanceMatch[1].trim();
+
+      // Resolve parent file path
+      const parentNormalizedPath = normalizePath(parentInstance.filePath);
+      const parentAbsolutePath = await resolveFilePath(projectRoot, parentNormalizedPath);
+
+      if (!parentAbsolutePath) {
+        return NextResponse.json({
+          success: false,
+          error: `Parent file not found: ${parentNormalizedPath}`,
+        });
+      }
+
+      const parentFileContent = await fs.readFile(parentAbsolutePath, "utf-8");
+      const parentLines = parentFileContent.split("\n");
+
+      // Replace the parent component
+      const newParentLines = [...parentLines];
+      newParentLines.splice(
+        parentInstance.lineStart - 1,
+        parentInstance.lineEnd - parentInstance.lineStart + 1,
+        ...parentCode.split("\n"),
+      );
+
+      await fs.writeFile(parentAbsolutePath, newParentLines.join("\n"), "utf-8");
+
+      console.log(`✅ Updated parent file ${parentNormalizedPath}`);
+      return NextResponse.json({
+        success: true,
+        fileSnapshot: parentFileContent,
+        generatedCode: parentCode,
+        modifiedLines: {
+          start: parentInstance.lineStart,
+          end: parentInstance.lineEnd,
+        },
+        editedFile: parentInstance.filePath, // Indicate which file was edited
+      });
+    }
+
+    // Check if AI returned full component or just target element
+    console.log("Looking for // FULL_COMPONENT marker...");
     const fullComponentMatch = newCode.match(/\/\/ FULL_COMPONENT\s*\n([\s\S]+)/);
     let codeToApply = newCode;
     let startLineToReplace = target.startLine;
     let endLineToReplace = target.endLine;
+
+    // Safety check: detect if AI returned full component without marker
+    const isFullComponentDeclaration = /^(export\s+)?(default\s+)?function\s+\w+/.test(newCode.trim()) ||
+                                       /^(export\s+)?const\s+\w+\s*=/.test(newCode.trim());
 
     if (fullComponentMatch) {
       console.log("Found // FULL_COMPONENT marker, extracting full component code");
@@ -196,10 +253,17 @@ export async function handleEdit(req: NextRequest): Promise<NextResponse> {
       console.log(
         `🔄 AI returned full component modification (lines ${startLineToReplace}-${endLineToReplace})`,
       );
-      console.log("Extracted component code length:", codeToApply.length);
-      console.log("Extracted component code (first 300 chars):", codeToApply.substring(0, 300));
+    } else if (isFullComponentDeclaration && target.startLine !== target.componentStart) {
+      // AI returned full component but forgot the marker!
+      console.log("⚠️  AI returned full component without marker - auto-detecting and fixing");
+      codeToApply = newCode;
+      startLineToReplace = target.componentStart;
+      endLineToReplace = target.componentEnd;
+      console.log(
+        `🔄 AI returned full component modification (lines ${startLineToReplace}-${endLineToReplace})`,
+      );
     } else {
-      console.log("No // FULL_COMPONENT marker found, treating as target element modification");
+      console.log("No marker found, treating as target element modification");
       console.log(
         `🔄 AI returned target element modification (lines ${startLineToReplace}-${endLineToReplace})`,
       );
@@ -210,10 +274,6 @@ export async function handleEdit(req: NextRequest): Promise<NextResponse> {
     // Validate the generated code parses correctly
     if (!validateGeneratedCode(codeToApply, targetCode, fileContent)) {
       console.error("❌ Generated code failed validation");
-      console.error("=== Generated code START ===");
-      console.error(codeToApply);
-      console.error("=== Generated code END ===");
-      console.error(`Length: ${codeToApply.length} chars, ${codeToApply.split('\n').length} lines`);
       return NextResponse.json({
         success: false,
         error: "Generated code is invalid - check server logs for details",
@@ -264,6 +324,15 @@ async function generateEdit(options: {
   componentStart: number;
   componentEnd: number;
   editHistory: EditHistoryItem[];
+  parentInstance?: {
+    filePath: string;
+    content: string;
+    lineStart: number;
+    lineEnd: number;
+    usageLineStart: number;
+    usageLineEnd: number;
+    componentName: string;
+  };
 }): Promise<string | null> {
   const {
     targetCode,
@@ -276,6 +345,7 @@ async function generateEdit(options: {
     componentStart,
     componentEnd,
     editHistory,
+    parentInstance,
   } = options;
 
   const apiKey = process.env.ANTHROPIC_API_KEY;
@@ -291,25 +361,29 @@ async function generateEdit(options: {
   const systemPrompt = `You are a precise code editor for React/JSX components.
 
 WHAT YOU'LL SEE:
-- Full component code with line annotations
-- The clicked element is marked with "// ← CLICKED ELEMENT STARTS" and "// ← CLICKED ELEMENT ENDS"
-- Lines within the element have "// ← (clicked element)"
-- These are just annotations to help you - they are NOT part of the actual code
+- Component Definition: Full code of the clicked component with line annotations
+  * The clicked element is marked with "// ← CLICKED ELEMENT STARTS" and "// ← CLICKED ELEMENT ENDS"
+  * These are just annotations - NOT part of the actual code
+${parentInstance ? `- Parent Instance: Where this component is used, with "// ← COMPONENT USAGE" marking the usage line` : ''}
 
-YOUR TASK:
-Modify ONLY the marked element (unless the request requires changing its parent/wrapper).
+YOUR DECISION - Choose ONE approach based on the user's request:
 
-OUTPUT:
-- Just the modified element code (WITHOUT the annotation comments)
-- OR if broader changes needed: "// FULL_COMPONENT\\n" + complete modified component (WITHOUT annotation comments)
+1. EDIT COMPONENT DEFINITION (most common):
+   - Modify styling, layout, or behavior that should apply to ALL instances
+   - Example requests: "make the button blue", "add padding", "change font size"
+   - Output: Just the modified element OR "// FULL_COMPONENT\\n" + complete modified component
+
+${parentInstance ? `2. EDIT PARENT INSTANCE (when user wants to modify THIS specific usage):
+   - Change props, text, or configuration for THIS specific instance only
+   - Example requests: "change this title to...", "remove this card", "add another button here"
+   - Output: "// EDIT_PARENT_INSTANCE\\n" + complete modified parent component` : ''}
 
 RULES:
 - Output ONLY code, no explanations
 - No markdown fences
-- Do NOT include the "// ← CLICKED ELEMENT" annotation comments in your output
+- Do NOT include annotation comments in your output
 - Preserve indentation
-- Make minimal changes
-- Do NOT modify unrelated elements`;
+- Make minimal changes`;
 
   let userPrompt = "";
 
@@ -323,16 +397,43 @@ RULES:
   }
 
   // Show full component with annotations
-  userPrompt += `Component (clicked element is annotated with "// ← CLICKED ELEMENT" comments):
+  userPrompt += `COMPONENT DEFINITION (clicked element is annotated):
 
 \`\`\`jsx
 ${fullComponentCode}
 \`\`\`
+`;
 
+  // Add parent instance if available
+  if (parentInstance) {
+    // Annotate the parent instance to show where the component is used
+    const parentLines = parentInstance.content.split('\n');
+    const annotatedParentLines = parentLines.map((line, idx) => {
+      const lineNum = parentInstance.lineStart + idx;
+      const isUsageLine = lineNum >= parentInstance.usageLineStart && lineNum <= parentInstance.usageLineEnd;
+      return line + (isUsageLine ? ' // ← COMPONENT USAGE' : '');
+    });
+
+    userPrompt += `
+PARENT INSTANCE (where component is used - in ${parentInstance.filePath}):
+
+\`\`\`jsx
+${annotatedParentLines.join('\n')}
+\`\`\`
+`;
+  }
+
+  userPrompt += `
 User request: "${suggestion}"
-${editHistory.length > 0 ? "\n(Build upon previous changes)" : ""}
+${editHistory.length > 0 ? "(Build upon previous changes)" : ""}
 
-Modify the annotated element to fulfill this request. Remember: do NOT include the annotation comments in your output.`;
+${parentInstance ?
+`Decide whether to:
+1. Edit the component definition (for changes that affect ALL instances)
+2. Edit the parent instance (for changes specific to THIS usage)
+
+Then output the appropriate code with the correct marker.` :
+`Modify the annotated element to fulfill this request. Remember: do NOT include the annotation comments in your output.`}`;
 
   try {
     const response = await model.invoke([
@@ -356,6 +457,20 @@ Modify the annotated element to fulfill this request. Remember: do NOT include t
 }
 
 function cleanGeneratedCode(code: string, baseIndentation: string): string {
+  // Check if this is a parent instance edit (preserve the marker)
+  const isParentEdit = code.trim().startsWith("// EDIT_PARENT_INSTANCE");
+  if (isParentEdit) {
+    const marker = "// EDIT_PARENT_INSTANCE\n";
+    code = code.replace(/^\/\/ EDIT_PARENT_INSTANCE\n?/, "");
+    // Clean and return early for parent edits
+    code = code
+      .replace(/^```[\w]*\n?/gm, "")
+      .replace(/\n?```$/gm, "")
+      .replace(/\s*\/\/ ← COMPONENT USAGE/g, "")
+      .trim();
+    return marker + code;
+  }
+
   // Check if this is a full component modification (preserve the marker)
   const isFullComponent = code.trim().startsWith("// FULL_COMPONENT");
   let marker = "";

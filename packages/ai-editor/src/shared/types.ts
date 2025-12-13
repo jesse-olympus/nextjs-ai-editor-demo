@@ -12,6 +12,23 @@ export interface ElementContext {
   props?: Record<string, unknown>;
 }
 
+export interface SourceLocation {
+  filePath: string;
+  lineNumber: number;
+  columnNumber: number;
+  componentName: string;
+  elementContext?: ElementContext;
+  debugStack?: string; // Raw _debugStack for server-side source map resolution
+  parentComponent?: {
+    filePath: string;
+    lineNumber: number;
+    columnNumber: number;
+    componentName: string;
+    debugStack?: string;
+    childKey?: string; // React key of the child component instance
+  };
+}
+
 export interface PersistedSession {
   sessionId: string;
   version: string; // Schema version for migrations

@@ -11,6 +11,8 @@ import React, {
 import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
 import { vscDarkPlus, vs } from "react-syntax-highlighter/dist/esm/styles/prism";
 import { AIEditorStorage, type PersistedSession } from "../shared/storage";
+import type { SourceLocation, ElementContext } from "../shared/types";
+import { buildReadQueryParams } from "./query-params";
 
 // =============================================================================
 // FEATURE FLAGS
@@ -21,24 +23,6 @@ const ENABLE_SESSION_PERSISTENCE = false; // TODO: Enable when fully tested
 // =============================================================================
 // TYPES
 // =============================================================================
-
-interface ElementContext {
-  tagName: string;
-  textContent?: string;
-  className?: string;
-  key?: string;
-  nthOfType?: number;
-  props?: Record<string, any>;
-}
-
-export interface SourceLocation {
-  filePath: string;
-  lineNumber: number;
-  columnNumber: number;
-  componentName: string;
-  elementContext?: ElementContext;
-  debugStack?: string; // Raw _debugStack for server-side source map resolution
-}
 
 interface ResolvedSourceInfo {
   filePath: string;
@@ -268,11 +252,32 @@ function getFiberFromElement(element: Element): FiberNode | null {
 function getComponentName(fiber: FiberNode | null): string {
   if (!fiber) return "Unknown";
   const type = fiber.type;
+
+  // Try _debugSource first (most reliable for Client Components)
+  if (fiber._debugSource?.fileName) {
+    const fileName = fiber._debugSource.fileName;
+    // Extract component name from file path (e.g., "components/InfoBox.tsx" -> "InfoBox")
+    const match = fileName.match(/\/([^/]+)\.(tsx?|jsx?)$/);
+    if (match) return match[1];
+  }
+
+  // Try type properties
   if (typeof type === "string") return type;
   if (typeof type === "function")
     return type.displayName || type.name || "Anonymous";
   if (type?.displayName) return type.displayName;
   if (type?.render?.name) return type.render.name;
+
+  // For Server Components, extract from _debugStack (no _debugSource on client)
+  if (fiber._debugStack) {
+    const stack = String(fiber._debugStack.stack || fiber._debugStack);
+    // Look for pattern: "at ComponentName ("
+    const match = stack.match(/at\s+([A-Z][a-zA-Z0-9]*)\s*\(/);
+    if (match && match[1] !== 'Object') {
+      return match[1];
+    }
+  }
+
   return "Unknown";
 }
 
@@ -405,10 +410,22 @@ function findSourceFromFiber(
 ): Omit<SourceLocation, "elementContext"> | null {
   if (!fiber) return null;
 
+  // For Server Components, _debugOwner contains the actual component info
+  // Structure: { name: "ComponentName", owner: { name: "ParentName", debugLocation: Error }, debugStack: Error }
+  let actualComponentName: string | null = null;
+  if (fiber._debugOwner && typeof fiber._debugOwner === 'object') {
+    const debugOwner = fiber._debugOwner as any;
+    if (debugOwner.name && typeof debugOwner.name === 'string') {
+      actualComponentName = debugOwner.name;
+    }
+  }
+
   let current: FiberNode | null = fiber;
   const visited = new Set<FiberNode>();
+  let iterations = 0;
 
-  while (current && !visited.has(current)) {
+  while (current && !visited.has(current) && iterations < 10) {
+    iterations++;
     visited.add(current);
 
     // Try to get source from various debug properties
@@ -421,44 +438,61 @@ function findSourceFromFiber(
       const filePath = cleanPath(sourceData.fileName);
 
       if (!shouldSkip(filePath)) {
-        // Walk up to find the nearest user component (skip Next.js internals)
-        let componentFiber: FiberNode | null = current;
-        while (componentFiber) {
-          if (isUserComponent(componentFiber)) {
-            const componentName = getComponentName(componentFiber);
+        // Use the actualComponentName from _debugOwner if available (Server Components)
+        // Otherwise walk up to find the nearest user component
+        if (actualComponentName) {
+          // Server Component - use _debugOwner.name
+          const rawDebugStack = current._debugStack
+            ? String(current._debugStack.stack || current._debugStack)
+            : undefined;
 
-            // Skip Next.js internal components
-            const isNextJSInternal = [
-              "Segment",
-              "Boundary",
-              "Router",
-              "Handler",
-              "Context",
-              "Layout",
-              "Template",
-              "Scroll",
-              "Focus",
-              "Loading",
-              "Error",
-            ].some((pattern) => componentName.includes(pattern));
+          return {
+            filePath,
+            lineNumber: sourceData.lineNumber || 1,
+            columnNumber: sourceData.columnNumber || 0,
+            componentName: actualComponentName,
+            debugStack: rawDebugStack,
+          };
+        } else {
+          // Client Component - walk up fiber tree
+          let componentFiber: FiberNode | null = current;
+          while (componentFiber) {
+            if (isUserComponent(componentFiber)) {
+              const componentName = getComponentName(componentFiber);
 
-            if (!isNextJSInternal) {
-              // Capture the raw _debugStack for server-side source map resolution
-              const rawDebugStack = current._debugStack
-                ? String(current._debugStack.stack || current._debugStack)
-                : undefined;
+              // Skip Next.js internal components
+              const isNextJSInternal = [
+                "Segment",
+                "Boundary",
+                "Router",
+                "Handler",
+                "Context",
+                "Layout",
+                "Template",
+                "Scroll",
+                "Focus",
+                "Loading",
+                "Error",
+              ].some((pattern) => componentName.includes(pattern));
 
-              return {
-                filePath,
-                lineNumber: sourceData.lineNumber || 1,
-                columnNumber: sourceData.columnNumber || 0,
-                componentName,
-                debugStack: rawDebugStack,
-              };
+              if (!isNextJSInternal) {
+                // Capture the raw _debugStack for server-side source map resolution
+                const rawDebugStack = current._debugStack
+                  ? String(current._debugStack.stack || current._debugStack)
+                  : undefined;
+
+                return {
+                  filePath,
+                  lineNumber: sourceData.lineNumber || 1,
+                  columnNumber: sourceData.columnNumber || 0,
+                  componentName,
+                  debugStack: rawDebugStack,
+                };
+              }
             }
+            componentFiber =
+              componentFiber.return || componentFiber._debugOwner || null;
           }
-          componentFiber =
-            componentFiber.return || componentFiber._debugOwner || null;
         }
       }
     }
@@ -567,6 +601,281 @@ function shouldSkip(p: string): boolean {
 // GET SOURCE FROM ELEMENT (Main export)
 // =============================================================================
 
+/**
+ * Find the parent component using _debugOwner (the component that rendered this one)
+ */
+function findParentComponentFromFiber(
+  childFiber: FiberNode,
+  childComponentName: string
+): {
+  filePath: string;
+  lineNumber: number;
+  columnNumber: number;
+  componentName: string;
+  debugStack?: string;
+  childKey?: string;
+} | null {
+  if (!childFiber) return null;
+
+  console.log(`[AI Editor] Looking for parent of ${childComponentName}`);
+  console.log(`[AI Editor] Has _debugOwner:`, !!childFiber._debugOwner);
+
+  // Find the child component's fiber to extract its key
+  let childComponentFiber: FiberNode | null = null;
+
+  console.log(`[AI Editor] Looking for component fiber for: ${childComponentName}`);
+  console.log(`[AI Editor] Starting fiber:`, childFiber);
+
+  // Check if _debugOwner points to the component fiber
+  if (childFiber._debugOwner && typeof childFiber._debugOwner === 'object') {
+    const debugOwner = childFiber._debugOwner as any;
+    console.log(`[AI Editor] _debugOwner:`, debugOwner);
+    console.log(`[AI Editor] _debugOwner.type:`, debugOwner.type);
+    console.log(`[AI Editor] _debugOwner.key:`, debugOwner.key);
+    // If it's a FiberNode (has type property), that's the component fiber
+    if (debugOwner.type && typeof debugOwner.type === 'function') {
+      const ownerComponentName = getComponentName(debugOwner);
+      console.log(`[AI Editor] _debugOwner component name: ${ownerComponentName}`);
+      if (ownerComponentName === childComponentName) {
+        childComponentFiber = debugOwner;
+        console.log(`[AI Editor] Found component fiber via _debugOwner`);
+      }
+    }
+  }
+
+  // Otherwise walk up via .return to find component fiber
+  if (!childComponentFiber) {
+    console.log(`[AI Editor] Walking up via .return to find component fiber`);
+    let current: FiberNode | null = childFiber;
+    let iterations = 0;
+    while (current && iterations < 20) {
+      iterations++;
+      const componentName = getComponentName(current);
+      const hasKey = !!current.key;
+      const index = (current as any).index;
+      console.log(`[AI Editor] Checking fiber: tag=${current.tag}, componentName=${componentName}, key=${current.key}, index=${index}, isUserComponent=${isUserComponent(current)}`);
+
+      if (isUserComponent(current)) {
+        console.log(`[AI Editor] Found user component: ${componentName}, key=${current.key}, index=${index}`);
+        if (componentName === childComponentName) {
+          childComponentFiber = current;
+          console.log(`[AI Editor] Found component fiber via .return walk`);
+          break;
+        }
+      }
+
+      // For Server Components, check if _debugOwner.name matches
+      // Server Components don't have a fiber with the component name, but their rendered elements do have _debugOwner
+      if (current._debugOwner && typeof current._debugOwner === 'object') {
+        const debugOwner = current._debugOwner as any;
+        if (debugOwner.name === childComponentName && !debugOwner.type) {
+          // This is a Server Component's rendered element
+          // But we need to make sure this is the ROOT element of the component, not a child element
+          // Check if the parent fiber is also part of the same component
+          const parent = current.return;
+          const parentDebugOwner = parent?._debugOwner as any;
+          const isRootElement = !parentDebugOwner || parentDebugOwner.name !== childComponentName;
+
+          console.log(`[AI Editor] Found fiber with _debugOwner.name=${childComponentName}, isRootElement=${isRootElement}, key=${current.key}, index=${index}`);
+
+          if (isRootElement) {
+            // This is the root element of the component - use this fiber's index
+            console.log(`[AI Editor] Found Server Component root element with index=${index}`);
+            childComponentFiber = current;
+            break;
+          }
+        }
+      }
+
+      current = current.return;
+    }
+  }
+
+  // Use key if available, otherwise use index
+  let childKey: string | undefined;
+  if (childComponentFiber?.key) {
+    childKey = String(childComponentFiber.key);
+  } else if (childComponentFiber && typeof (childComponentFiber as any).index === 'number') {
+    // Use index as fallback for Server Components
+    childKey = String((childComponentFiber as any).index);
+  }
+
+  console.log(`[AI Editor] Child component fiber:`, childComponentFiber);
+  console.log(`[AI Editor] Child component key:`, childKey);
+  console.log(`[AI Editor] Child component index:`, (childComponentFiber as any)?.index);
+
+  // Two patterns to handle:
+  // 1. Server Component element: fiber._debugOwner = { name: "ChildComponent", owner: { name: "ParentComponent", ... } }
+  // 2. Client Component element: fiber._debugOwner = ComponentFiberNode, ComponentFiberNode._debugOwner = { name: "ParentComponent", ... }
+
+  if (childFiber._debugOwner && typeof childFiber._debugOwner === 'object') {
+    const debugOwner = childFiber._debugOwner as any;
+
+    console.log(`[AI Editor] _debugOwner.name:`, debugOwner.name);
+    console.log(`[AI Editor] _debugOwner.type:`, debugOwner.type);
+    console.log(`[AI Editor] _debugOwner.owner:`, debugOwner.owner);
+
+    // Pattern 1: Server Component - has owner.name
+    if (debugOwner.owner && debugOwner.owner.name) {
+      const parentName = debugOwner.owner.name;
+      const parentDebugLocation = debugOwner.owner.debugLocation;
+
+      console.log(`[AI Editor] Found parent via _debugOwner.owner (Server Component): ${parentName}`);
+
+      if (parentDebugLocation) {
+        const stack = String(parentDebugLocation.stack || parentDebugLocation);
+        console.log(`[AI Editor] Parent debug location stack:`, stack.split('\n').slice(0, 3));
+
+        return {
+          filePath: "", // Will be resolved on server
+          lineNumber: 0,
+          columnNumber: 0,
+          componentName: parentName,
+          debugStack: stack,
+          childKey,
+        };
+      }
+    }
+
+    // Pattern 2: Client Component - _debugOwner is a FiberNode, check its _debugOwner
+    if (debugOwner.type && typeof debugOwner.type === 'function') {
+      // This is a FiberNode (Client Component), check its _debugOwner
+      const componentFiberOwner = debugOwner._debugOwner;
+      console.log(`[AI Editor] Checking component fiber's _debugOwner:`, componentFiberOwner);
+
+      if (componentFiberOwner && typeof componentFiberOwner === 'object') {
+        const parentName = componentFiberOwner.name;
+        const parentDebugLocation = componentFiberOwner.debugLocation;
+
+        if (parentName && typeof parentName === 'string') {
+          console.log(`[AI Editor] Found parent via _debugOwner._debugOwner (Client Component): ${parentName}`);
+
+          if (parentDebugLocation) {
+            const stack = String(parentDebugLocation.stack || parentDebugLocation);
+            console.log(`[AI Editor] Parent debug location stack:`, stack.split('\n').slice(0, 3));
+
+            return {
+              filePath: "", // Will be resolved on server
+              lineNumber: 0,
+              columnNumber: 0,
+              componentName: parentName,
+              debugStack: stack,
+              childKey,
+            };
+          }
+        }
+      }
+    }
+  }
+
+  // Fallback: traverse fiber tree via .return
+  let current: FiberNode | null = childFiber.return;
+  const visited = new Set<FiberNode>();
+  let iterations = 0;
+
+  while (current && !visited.has(current) && iterations < 20) {
+    iterations++;
+    visited.add(current);
+
+    console.log(`[AI Editor] Iteration ${iterations}: isUserComponent=${isUserComponent(current)}`);
+
+    if (isUserComponent(current)) {
+      const componentName = getComponentName(current);
+      console.log(`[AI Editor] Iteration ${iterations}: Found user component "${componentName}"`);
+
+      // Skip if it's the same component as the child
+      if (componentName === childComponentName) {
+        console.log(`[AI Editor] Skipping same component: ${componentName}`);
+        current = current._debugOwner || null;
+        continue;
+      }
+
+      // Skip Next.js internal components and AI Editor wrapper
+      const shouldSkipComponent =
+        componentName.includes("AIEditorProvider") || // Skip the AI Editor wrapper itself
+        componentName.startsWith("__next") || // Skip all Next.js internal components like __next_root_layout_boundary__
+        componentName.startsWith("_") || // Skip internal components starting with underscore
+        [
+          "Segment",
+          "Boundary",
+          "Router",
+          "Handler",
+          "Context",
+          "Layout",
+          "Template",
+          "Scroll",
+          "Focus",
+          "Loading",
+          "Error",
+          "RootLayout", // Skip root layout wrapper
+          "NotFound",
+        ].some((pattern) => componentName.includes(pattern));
+
+      if (shouldSkipComponent) {
+        console.log(`[AI Editor] Skipping Next.js internal: ${componentName}`);
+        current = current._debugOwner || null;
+        continue;
+      }
+
+      // Try to get source from various debug properties
+      const sourceData =
+        current._debugSource ||
+        extractFromDebugStack(current) ||
+        extractFromDebugOwner(current);
+
+      if (sourceData?.fileName) {
+        const filePath = cleanPath(sourceData.fileName);
+
+        if (!shouldSkip(filePath)) {
+          const rawDebugStack = current._debugStack
+            ? String(current._debugStack.stack || current._debugStack)
+            : undefined;
+
+          console.log(`[AI Editor] Found parent component via _debugOwner: ${componentName} in ${filePath}`);
+
+          return {
+            filePath,
+            lineNumber: sourceData.lineNumber || 1,
+            columnNumber: sourceData.columnNumber || 0,
+            componentName,
+            debugStack: rawDebugStack,
+            childKey,
+          };
+        }
+      }
+    }
+
+    // Continue traversing using _debugOwner
+    const nextOwner = current._debugOwner;
+    console.log(`[AI Editor] Moving to next: _debugOwner=${!!nextOwner}`);
+    current = nextOwner || null;
+  }
+
+  console.log(`[AI Editor] Loop ended after ${iterations} iterations. Reason: current=${!!current}, visited=${visited.size}`);
+
+  // If no parent found with source info, use child's debugStack to find parent on server
+  // For Server Components, the child's debugStack contains the component call stack
+  const childDebugStack = childFiber._debugStack
+    ? String(childFiber._debugStack.stack || childFiber._debugStack)
+    : null;
+
+  if (childDebugStack) {
+    // Use the child's debugStack to resolve the real parent on the server
+    console.log(`[AI Editor] Will resolve parent from child's debugStack on server`);
+
+    return {
+      filePath: "", // Will be resolved on server from debugStack
+      lineNumber: 0,
+      columnNumber: 0,
+      componentName: "", // Will be determined on server
+      debugStack: childDebugStack, // Use child's debugStack for server-side resolution
+      childKey,
+    };
+  }
+
+  return null;
+}
+
 function getSourceFromElement(element: Element): SourceLocation | null {
   // Walk up DOM to find element with fiber
   let current: Element | null = element;
@@ -586,7 +895,14 @@ function getSourceFromElement(element: Element): SourceLocation | null {
   // Add element context for precise matching
   const elementContext = captureElementContext(element, fiber);
 
-  return { ...source, elementContext };
+  // Find parent component from Fiber tree
+  const parentComponent = findParentComponentFromFiber(fiber, source.componentName);
+
+  return {
+    ...source,
+    elementContext,
+    parentComponent: parentComponent || undefined,
+  };
 }
 
 // Debug helper
@@ -617,6 +933,15 @@ export function AIEditorProvider({
   const [showStaleWarning, setShowStaleWarning] = useState(false);
   const [staleSession, setStaleSession] = useState<PersistedSession | null>(null);
   const [hasActiveSession, setHasActiveSession] = useState(false);
+  const [parentInstance, setParentInstance] = useState<{
+    filePath: string;
+    content: string;
+    lineStart: number;
+    lineEnd: number;
+    usageLineStart: number;
+    usageLineEnd: number;
+    componentName: string;
+  } | null>(null);
 
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
@@ -721,6 +1046,8 @@ export function AIEditorProvider({
               suggestion: item.suggestion,
               success: item.success,
             })),
+            // Pass parent instance if available
+            parentInstance,
           }),
         });
         const result = await res.json();
@@ -791,7 +1118,7 @@ export function AIEditorProvider({
         setIsLoading(false);
       }
     },
-    [selectedSource, editHistory],
+    [selectedSource, editHistory, parentInstance],
   );
 
   const handleSelect = useCallback(
@@ -842,6 +1169,8 @@ export function AIEditorProvider({
           setHasActiveSession={setHasActiveSession}
           restoreSession={restoreSession}
           handleClearSession={handleClearSession}
+          parentInstance={parentInstance}
+          setParentInstance={setParentInstance}
         />
       )}
     </EditorContext.Provider>
@@ -863,6 +1192,8 @@ function EditorOverlay({
   setHasActiveSession,
   restoreSession,
   handleClearSession,
+  parentInstance,
+  setParentInstance,
 }: {
   theme: "light" | "dark";
   onSelect: (el: Element, source: SourceLocation) => void;
@@ -874,6 +1205,24 @@ function EditorOverlay({
   setHasActiveSession: (value: boolean) => void;
   restoreSession: (session: PersistedSession) => void;
   handleClearSession: () => void;
+  parentInstance: {
+    filePath: string;
+    content: string;
+    lineStart: number;
+    lineEnd: number;
+    usageLineStart: number;
+    usageLineEnd: number;
+    componentName: string;
+  } | null;
+  setParentInstance: (value: {
+    filePath: string;
+    content: string;
+    lineStart: number;
+    lineEnd: number;
+    usageLineStart: number;
+    usageLineEnd: number;
+    componentName: string;
+  } | null) => void;
 }) {
   const {
     selectedSource,
@@ -912,19 +1261,7 @@ function EditorOverlay({
   // Fetch code preview and absolute path
   useEffect(() => {
     if (selectedSource) {
-      const params: Record<string, string> = {
-        path: selectedSource.filePath,
-        line: String(selectedSource.lineNumber),
-        tagName: selectedSource.elementContext?.tagName || "",
-        nthOfType: String(selectedSource.elementContext?.nthOfType || 0),
-        textContent: selectedSource.elementContext?.textContent || "",
-        className: selectedSource.elementContext?.className || "",
-      };
-
-      // Include debugStack if available for server-side source map resolution
-      if (selectedSource.debugStack) {
-        params.debugStack = selectedSource.debugStack;
-      }
+      const params = buildReadQueryParams(selectedSource);
 
       fetch(`/api/ai-editor/read?` + new URLSearchParams(params))
         .then((r) => r.json())
@@ -934,12 +1271,14 @@ function EditorOverlay({
               lineStart: d.lineStart,
               targetStartLine: d.targetStartLine,
               targetEndLine: d.targetEndLine,
-              componentName: d.componentName
+              componentName: d.componentName,
+              hasParentInstance: !!d.parentInstance
             });
             setCode(d.content);
             setCodeLineStart(d.lineStart || 1);
             setTargetStartLine(d.targetStartLine || null);
             setTargetEndLine(d.targetEndLine || null);
+            setParentInstance(d.parentInstance || null);
 
             // Store component name from parsed code if available
             if (d.componentName) {
@@ -952,6 +1291,7 @@ function EditorOverlay({
           setCodeLineStart(1);
           setTargetStartLine(null);
           setTargetEndLine(null);
+          setParentInstance(null);
         });
 
       // Fetch absolute path
@@ -1069,18 +1409,7 @@ function EditorOverlay({
 
       // Refresh code preview to show the updated code
       if (selectedSource) {
-        const params: Record<string, string> = {
-          path: selectedSource.filePath,
-          line: String(selectedSource.lineNumber),
-          tagName: selectedSource.elementContext?.tagName || "",
-          nthOfType: String(selectedSource.elementContext?.nthOfType || 0),
-          textContent: selectedSource.elementContext?.textContent || "",
-          className: selectedSource.elementContext?.className || "",
-        };
-
-        if (selectedSource.debugStack) {
-          params.debugStack = selectedSource.debugStack;
-        }
+        const params = buildReadQueryParams(selectedSource);
 
         fetch(`/api/ai-editor/read?` + new URLSearchParams(params))
           .then((r) => r.json())
@@ -1141,18 +1470,7 @@ function EditorOverlay({
       });
 
       // Refresh code preview
-      const params: Record<string, string> = {
-        path: selectedSource.filePath,
-        line: String(selectedSource.lineNumber),
-        tagName: selectedSource.elementContext?.tagName || "",
-        nthOfType: String(selectedSource.elementContext?.nthOfType || 0),
-        textContent: selectedSource.elementContext?.textContent || "",
-        className: selectedSource.elementContext?.className || "",
-      };
-
-      if (selectedSource.debugStack) {
-        params.debugStack = selectedSource.debugStack;
-      }
+      const params = buildReadQueryParams(selectedSource);
 
       fetch(`/api/ai-editor/read?` + new URLSearchParams(params))
         .then((r) => r.json())
@@ -1188,18 +1506,7 @@ function EditorOverlay({
 
     // Refresh code preview if successful
     if (res.success && selectedSource) {
-      const params: Record<string, string> = {
-        path: selectedSource.filePath,
-        line: String(selectedSource.lineNumber),
-        tagName: selectedSource.elementContext?.tagName || "",
-        nthOfType: String(selectedSource.elementContext?.nthOfType || 0),
-        textContent: selectedSource.elementContext?.textContent || "",
-        className: selectedSource.elementContext?.className || "",
-      };
-
-      if (selectedSource.debugStack) {
-        params.debugStack = selectedSource.debugStack;
-      }
+      const params = buildReadQueryParams(selectedSource, false);
 
       fetch(`/api/ai-editor/read?` + new URLSearchParams(params))
         .then((r) => r.json())
@@ -1256,18 +1563,7 @@ function EditorOverlay({
       });
 
       // Refresh code preview
-      const params: Record<string, string> = {
-        path: selectedSource.filePath,
-        line: String(selectedSource.lineNumber),
-        tagName: selectedSource.elementContext?.tagName || "",
-        nthOfType: String(selectedSource.elementContext?.nthOfType || 0),
-        textContent: selectedSource.elementContext?.textContent || "",
-        className: selectedSource.elementContext?.className || "",
-      };
-
-      if (selectedSource.debugStack) {
-        params.debugStack = selectedSource.debugStack;
-      }
+      const params = buildReadQueryParams(selectedSource);
 
       await fetch(`/api/ai-editor/read?` + new URLSearchParams(params))
         .then((r) => r.json())
@@ -1687,6 +1983,61 @@ function EditorOverlay({
                 }}
               >
                 {code}
+              </SyntaxHighlighter>
+            </div>
+          )}
+
+          {parentInstance && (
+            <div style={{ marginBottom: 20 }}>
+              <div
+                style={{
+                  fontSize: 11,
+                  fontWeight: 600,
+                  marginBottom: 8,
+                  color: c.muted,
+                  textTransform: "uppercase",
+                }}
+              >
+                Used In: {parentInstance.componentName} ({parentInstance.filePath})
+              </div>
+              <SyntaxHighlighter
+                language="tsx"
+                style={isDark ? vscDarkPlus : vs}
+                showLineNumbers={true}
+                startingLineNumber={parentInstance.lineStart}
+                customStyle={{
+                  background: c.bgAlt,
+                  borderRadius: 10,
+                  fontSize: 14,
+                  margin: 0,
+                  maxHeight: 180,
+                  overflowX: "auto",
+                  border: `1px solid ${c.border}`,
+                }}
+                lineNumberStyle={{
+                  minWidth: "2.5em",
+                  paddingRight: "1em",
+                  color: c.muted,
+                  textAlign: "right",
+                  userSelect: "none",
+                }}
+                wrapLines={true}
+                lineProps={(lineNumber) => {
+                  const isUsageLine =
+                    lineNumber >= parentInstance.usageLineStart &&
+                    lineNumber <= parentInstance.usageLineEnd;
+                  return {
+                    style: {
+                      backgroundColor: isUsageLine
+                        ? isDark
+                          ? "rgba(255, 165, 0, 0.15)"
+                          : "rgba(255, 165, 0, 0.2)"
+                        : "transparent",
+                    },
+                  };
+                }}
+              >
+                {parentInstance.content}
               </SyntaxHighlighter>
             </div>
           )}

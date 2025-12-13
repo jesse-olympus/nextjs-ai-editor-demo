@@ -84,6 +84,61 @@ export function parseDebugStack(stack: string | any): CompiledPosition | null {
 }
 
 /**
+ * Parse debug stack to extract both component instance (parent) and definition
+ * Returns up to 2 frames: [componentDefinition, parentInstance]
+ */
+export function parseDebugStackFrames(stack: string | any): CompiledPosition[] {
+  if (!stack) return [];
+
+  const stackStr =
+    typeof stack === "string" ? stack : stack.stack || String(stack);
+  const frames = stackStr.split("\n");
+
+  const skipPatterns = [
+    "node_modules",
+    "SegmentViewNode",
+    "LayoutRouter",
+    "ErrorBoundary",
+    "fakeJSXCallSite",
+    "react_stack_bottom_frame",
+  ];
+
+  const positions: CompiledPosition[] = [];
+
+  for (const frame of frames) {
+    if (skipPatterns.some((p) => frame.includes(p))) continue;
+
+    const match = frame.match(/at\s+(\w+)\s+\((.+?):(\d+):(\d+)\)?$/);
+    if (match) {
+      const componentName = match[1];
+      let filePath = match[2];
+      const line = parseInt(match[3], 10);
+      const column = parseInt(match[4], 10);
+
+      // Extract chunk ID
+      let chunkId: string | undefined;
+      const chunkMatch = filePath.match(/\?([^:]+)$/);
+      if (chunkMatch) {
+        chunkId = chunkMatch[1];
+        filePath = filePath.replace(/\?[^:]*$/, "");
+      }
+
+      filePath = cleanPathTurbopack(filePath);
+
+      if (!shouldSkip(filePath)) {
+        positions.push({ filePath, line, column, chunkId });
+
+        // Get up to 2 frames: component definition and parent instance
+        if (positions.length >= 2) break;
+      }
+    }
+  }
+
+  console.log(`parseDebugStackFrames extracted ${positions.length} frames:`, positions);
+  return positions;
+}
+
+/**
  * Clean paths for turbopack - preserve full file paths, only clean protocol prefixes
  */
 function cleanPathTurbopack(p: string): string {
