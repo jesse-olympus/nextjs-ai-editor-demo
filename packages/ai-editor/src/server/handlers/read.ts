@@ -177,7 +177,7 @@ export async function handleRead(req: NextRequest): Promise<NextResponse> {
 
           const parentTarget = findTargetElement(parentAst, parentContent, {
             componentName: resolvedParentComponentName,
-            lineNumber: resolvedParentLine,
+            lineNumber: 0, // Don't use line number - rely on nthOfType to find correct instance
             elementContext: {
               tagName: componentName, // Search for child component usage
               nthOfType, // Find specific instance if key is numeric
