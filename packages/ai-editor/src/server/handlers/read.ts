@@ -9,7 +9,7 @@ import {
   normalizePath,
   resolveFilePath,
 } from "../utils/file-system";
-import { parseDebugStack, resolveOriginalPosition } from "../utils/source-map";
+import { parseDebugStack, resolveOriginalPosition, extractComponentNameFromStack } from "../utils/source-map";
 import {
   parseFile,
   findTargetElement,
@@ -134,9 +134,13 @@ export async function handleRead(req: NextRequest): Promise<NextResponse> {
       let resolvedParentLine = parentLine;
       let resolvedParentComponentName = parentComponentName;
 
-      // If we have parent component name from Fiber tree (_debugOwner.owner.name),
-      // use parseDebugStack to resolve the parent's position from its debugLocation
-      if (resolvedParentComponentName && parentDebugStack) {
+      // Extract component name from debugStack if not provided by client
+      if (!resolvedParentComponentName && parentDebugStack) {
+        resolvedParentComponentName = extractComponentNameFromStack(parentDebugStack) || '';
+      }
+
+      // Parse debugStack to resolve the parent's position from its debugLocation
+      if (parentDebugStack) {
         const compiledPos = parseDebugStack(parentDebugStack);
         if (compiledPos) {
           const originalPos = await resolveOriginalPosition(
@@ -177,10 +181,11 @@ export async function handleRead(req: NextRequest): Promise<NextResponse> {
 
           const parentTarget = findTargetElement(parentAst, parentContent, {
             componentName: resolvedParentComponentName,
-            lineNumber: 0, // Don't use line number - rely on nthOfType to find correct instance
+            lineNumber: 0, // Don't use line number - rely on element context to find correct instance
             elementContext: {
               tagName: componentName, // Search for child component usage
               nthOfType, // Find specific instance if key is numeric
+              textContent: textContent || undefined, // Use text content to match the specific instance
             },
           });
 
@@ -205,6 +210,7 @@ export async function handleRead(req: NextRequest): Promise<NextResponse> {
       }
     } catch (error) {
       // Non-fatal, continue without parent instance
+      console.error("Error resolving parent instance:", error);
     }
   }
 

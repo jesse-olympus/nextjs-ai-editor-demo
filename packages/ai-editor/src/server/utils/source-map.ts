@@ -85,6 +85,43 @@ export function parseDebugStack(stack: string | any): CompiledPosition | null {
 }
 
 /**
+ * Extract component name from debug stack
+ * Format: "at ComponentName (file-path:line:column)"
+ */
+export function extractComponentNameFromStack(stack: string | any): string | null {
+  if (!stack) return null;
+
+  const stackStr =
+    typeof stack === "string" ? stack : stack.stack || String(stack);
+  const frames = stackStr.split("\n");
+
+  const skipPatterns = [
+    "node_modules",
+    "SegmentViewNode",
+    "LayoutRouter",
+    "ErrorBoundary",
+    "fakeJSXCallSite",
+    "react_stack_bottom_frame",
+  ];
+
+  for (const frame of frames) {
+    if (skipPatterns.some((p) => frame.includes(p))) continue;
+
+    // Match: at Name (path:line:col)
+    const match = frame.match(/at\s+(\w+)\s+\(/);
+    if (match && match[1]) {
+      const componentName = match[1];
+      // Skip generic names
+      if (componentName !== "Object" && componentName !== "anonymous") {
+        return componentName;
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
  * Parse debug stack to extract both component instance (parent) and definition
  * Returns up to 2 frames: [componentDefinition, parentInstance]
  */

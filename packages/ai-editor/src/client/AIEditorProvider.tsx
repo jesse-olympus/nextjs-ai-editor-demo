@@ -482,17 +482,14 @@ export function AIEditorProvider({
 
       // Generate cache key
       const cacheKey = `${source.componentName}:${source.elementContext?.tagName || "div"}:${lastEdit || "initial"}`;
-      console.log('[AI Editor] fetchSuggestions called. cacheKey:', cacheKey, 'lastEdit:', lastEdit, 'excludedSuggestions:', excludedSuggestions);
 
       // Check cache (skip if we're excluding suggestions)
       const cached = !excludedSuggestions?.length ? suggestionsCache.get(cacheKey) : null;
       if (cached && Date.now() - cached.timestamp < CACHE_TTL) {
-        console.log('[AI Editor] Using cached suggestions');
         setSuggestions(cached.suggestions);
         return;
       }
 
-      console.log('[AI Editor] Fetching new suggestions from API');
       setSuggestionsLoading(true);
 
       try {
@@ -715,7 +712,8 @@ function EditorOverlay({
     const params = buildReadQueryParams(source, options.includeParent ?? true);
 
     try {
-      const response = await fetch(`/api/ai-editor/read?` + new URLSearchParams(params));
+      const url = `/api/ai-editor/read?` + new URLSearchParams(params);
+      const response = await fetch(url);
       const data = await response.json();
 
       if (data.success) {

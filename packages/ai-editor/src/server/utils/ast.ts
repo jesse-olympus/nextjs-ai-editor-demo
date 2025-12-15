@@ -81,6 +81,12 @@ export function extractComponentName(ast: t.File): string | null {
         if (t.isIdentifier(declarator.id)) {
           componentName = declarator.id.name;
         }
+      } else if (path.node.specifiers && path.node.specifiers.length > 0) {
+        // Handle: function Foo() {}; export { Foo };
+        const specifier = path.node.specifiers[0];
+        if (t.isExportSpecifier(specifier) && t.isIdentifier(specifier.exported)) {
+          componentName = specifier.exported.name;
+        }
       }
     },
   });
@@ -307,17 +313,40 @@ export function findTargetElement(
     };
   }
 
-  // Strategy 2: Use nthOfType as fallback (when no exact line match)
-  if (elementContext?.nthOfType && elementContext.tagName) {
+  // Strategy 2: Use element context to match (when no exact line match)
+  if (elementContext?.tagName) {
     const allOfTag = allElementsByTag.get(elementContext.tagName);
-    if (allOfTag && allOfTag.length >= elementContext.nthOfType) {
-      const target = allOfTag[elementContext.nthOfType - 1];
-      return {
-        startLine: target.startLine,
-        endLine: target.endLine,
-        componentStart,
-        componentEnd,
-      };
+    if (allOfTag && allOfTag.length > 0) {
+      // If we have textContent or other context, score all elements and pick the best match
+      if (elementContext.textContent || elementContext.className) {
+        for (const elem of allOfTag) {
+          if (t.isJSXElement(elem.node)) {
+            elem.score = scoreElementMatch(elem.node, elementContext, fileContent);
+          }
+        }
+        allOfTag.sort((a, b) => b.score - a.score);
+
+        // Return the best match if it has a good score
+        if (allOfTag[0].score > 50) { // 50 is the base score for tag name match
+          return {
+            startLine: allOfTag[0].startLine,
+            endLine: allOfTag[0].endLine,
+            componentStart,
+            componentEnd,
+          };
+        }
+      }
+
+      // Otherwise, use nthOfType if provided
+      if (elementContext.nthOfType && allOfTag.length >= elementContext.nthOfType) {
+        const target = allOfTag[elementContext.nthOfType - 1];
+        return {
+          startLine: target.startLine,
+          endLine: target.endLine,
+          componentStart,
+          componentEnd,
+        };
+      }
     }
   }
 
